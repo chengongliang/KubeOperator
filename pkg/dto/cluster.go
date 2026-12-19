@@ -110,9 +110,115 @@ type IsClusterNameExist struct {
 	IsExist bool `json:"isExist"`
 }
 
+const (
+	UpgradeStrategyRolling = "rolling"
+	UpgradeStrategyLegacy  = "legacy"
+
+	PreflightLevelPass  = "PASS"
+	PreflightLevelWarn  = "WARN"
+	PreflightLevelError = "ERROR"
+)
+
 type ClusterUpgrade struct {
-	ClusterName string `json:"clusterName"`
-	Version     string `json:"version"`
+	ClusterName         string `json:"clusterName"`
+	Version             string `json:"version"`
+	Strategy            string `json:"strategy"`            // "rolling" (default) or "legacy"
+	MaxUnavailable      int    `json:"maxUnavailable"`      // worker batch concurrency, default 1
+	DrainTimeoutSeconds int    `json:"drainTimeoutSeconds"` // per-node drain timeout, default 300
+	IgnoreDaemonSets    *bool  `json:"ignoreDaemonSets"`    // default true
+	DeleteEmptyDirData  *bool  `json:"deleteEmptyDirData"`  // default true
+	ForceDrain          bool   `json:"forceDrain"`          // default false
+	SkipRuntimeUpgrade  bool   `json:"skipRuntimeUpgrade"`  // default false
+}
+
+func (u *ClusterUpgrade) NormalizedStrategy() string {
+	if u.Strategy == UpgradeStrategyLegacy {
+		return UpgradeStrategyLegacy
+	}
+	return UpgradeStrategyRolling
+}
+
+func (u *ClusterUpgrade) NormalizedMaxUnavailable() int {
+	if u.MaxUnavailable <= 0 {
+		return 1
+	}
+	return u.MaxUnavailable
+}
+
+func (u *ClusterUpgrade) NormalizedDrainTimeoutSeconds() int {
+	if u.DrainTimeoutSeconds <= 0 {
+		return 300
+	}
+	return u.DrainTimeoutSeconds
+}
+
+func (u *ClusterUpgrade) ShouldIgnoreDaemonSets() bool {
+	if u.IgnoreDaemonSets == nil {
+		return true
+	}
+	return *u.IgnoreDaemonSets
+}
+
+func (u *ClusterUpgrade) ShouldDeleteEmptyDirData() bool {
+	if u.DeleteEmptyDirData == nil {
+		return true
+	}
+	return *u.DeleteEmptyDirData
+}
+
+type ClusterUpgradePreflightItem struct {
+	Name    string `json:"name"`
+	Level   string `json:"level"` // PASS | WARN | ERROR
+	Message string `json:"message"`
+}
+
+type ClusterUpgradePreflightResult struct {
+	ClusterName        string                        `json:"clusterName"`
+	CurrentVersion     string                        `json:"currentVersion"`
+	TargetVersion      string                        `json:"targetVersion"`
+	RuntimeType        string                        `json:"runtimeType"`
+	NeedRuntimeMigrate bool                          `json:"needRuntimeMigrate"`
+	CanUpgrade         bool                          `json:"canUpgrade"`
+	Items              []ClusterUpgradePreflightItem `json:"items"`
+}
+
+type ClusterRuntimeMigrate struct {
+	ClusterName         string `json:"clusterName"`
+	TargetRuntime       string `json:"targetRuntime"`       // "containerd"
+	ContainerdVersion   string `json:"containerdVersion"`   // optional override, e.g. "1.6.28"
+	MaxUnavailable      int    `json:"maxUnavailable"`      // worker batch size, default 1
+	DrainTimeoutSeconds int    `json:"drainTimeoutSeconds"` // default 300
+	IgnoreDaemonSets    *bool  `json:"ignoreDaemonSets"`    // default true
+	DeleteEmptyDirData  *bool  `json:"deleteEmptyDirData"`  // default true
+	ForceDrain          bool   `json:"forceDrain"`          // default false
+}
+
+func (m *ClusterRuntimeMigrate) NormalizedMaxUnavailable() int {
+	if m.MaxUnavailable <= 0 {
+		return 1
+	}
+	return m.MaxUnavailable
+}
+
+func (m *ClusterRuntimeMigrate) NormalizedDrainTimeoutSeconds() int {
+	if m.DrainTimeoutSeconds <= 0 {
+		return 300
+	}
+	return m.DrainTimeoutSeconds
+}
+
+func (m *ClusterRuntimeMigrate) ShouldIgnoreDaemonSets() bool {
+	if m.IgnoreDaemonSets == nil {
+		return true
+	}
+	return *m.IgnoreDaemonSets
+}
+
+func (m *ClusterRuntimeMigrate) ShouldDeleteEmptyDirData() bool {
+	if m.DeleteEmptyDirData == nil {
+		return true
+	}
+	return *m.DeleteEmptyDirData
 }
 
 type ClusterHealth struct {

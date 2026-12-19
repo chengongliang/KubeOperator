@@ -3,13 +3,13 @@ package model
 import (
 	"fmt"
 	"strconv"
-	"strings"
 
 	"github.com/KubeOperator/KubeOperator/pkg/constant"
 	"github.com/KubeOperator/KubeOperator/pkg/db"
 	"github.com/KubeOperator/KubeOperator/pkg/logger"
 	"github.com/KubeOperator/KubeOperator/pkg/model/common"
 	"github.com/KubeOperator/KubeOperator/pkg/service/cluster/adm/facts"
+	versionUtil "github.com/KubeOperator/KubeOperator/pkg/util/version"
 	"github.com/KubeOperator/kobe/api"
 	uuid "github.com/satori/go.uuid"
 )
@@ -367,8 +367,7 @@ func (c Cluster) PrepareTools() []ClusterTool {
 func (c Cluster) GetKobeVars() map[string]string {
 	result := map[string]string{}
 	if c.Version != "" {
-		index := strings.Index(c.Version, "-")
-		result[facts.KubeVersionFactName] = c.Version[:index]
+		result[facts.KubeVersionFactName] = versionUtil.StripSuffix(c.Version)
 	}
 	if c.NodeNameRule != "" {
 		if c.NodeNameRule == constant.NodeNameRuleIP {
@@ -464,8 +463,35 @@ func (c Cluster) ParseInventory() *api.Inventory {
 				Children: []string{},
 				Vars:     map[string]string{},
 			},
+			{
+				Name:     "upgrade-target",
+				Hosts:    []string{},
+				Children: []string{},
+				Vars:     map[string]string{},
+			},
 		},
 	}
+}
+
+// ParseInventoryForTargets builds the full cluster inventory (preserving kube-master/etcd/kube-worker
+// topology for template rendering) while placing only targets in the "upgrade-target" Ansible group.
+func (c Cluster) ParseInventoryForTargets(targets []string) *api.Inventory {
+	inv := c.ParseInventory()
+	copied := make([]string, len(targets))
+	copy(copied, targets)
+	for i := range inv.Groups {
+		if inv.Groups[i].Name == "upgrade-target" {
+			inv.Groups[i].Hosts = copied
+			return inv
+		}
+	}
+	inv.Groups = append(inv.Groups, &api.Group{
+		Name:     "upgrade-target",
+		Hosts:    copied,
+		Children: []string{},
+		Vars:     map[string]string{},
+	})
+	return inv
 }
 
 func (c Cluster) loadNetworkVars(result map[string]string) {

@@ -34,7 +34,8 @@ const (
 	IMPORT_CLUSTER  = "导入集群|Import cluster"
 	INIT_CLUSTER    = "初始化集群|Init cluster"
 	DELETE_CLUSTER  = "删除集群|Delete cluster"
-	UPGRADE_CLUSTER = "集群升级|Upgrade cluster"
+	UPGRADE_CLUSTER         = "集群升级|Upgrade cluster"
+	MIGRATE_CLUSTER_RUNTIME = "集群运行时迁移|Migrate cluster runtime"
 	HEALTH_CHECK    = "集群健康检查|Health check"
 	HEALTH_RECOVER  = "集群健康恢复|Health recover"
 

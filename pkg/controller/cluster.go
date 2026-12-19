@@ -245,6 +245,44 @@ func (c ClusterController) PostUpgrade() error {
 	return c.ClusterUpgradeService.Upgrade(req)
 }
 
+// Preflight Check Before Cluster Upgrade
+// @Tags clusters
+// @Summary Preflight check before cluster rolling upgrade
+// @Description Validate version jump, runtime compatibility, node health and offline packages
+// @Param request body dto.ClusterUpgrade true "request"
+// @Accept  json
+// @Produce  json
+// @Success 200 {object} dto.ClusterUpgradePreflightResult
+// @Security ApiKeyAuth
+// @Router /clusters/upgrade/preflight [post]
+func (c ClusterController) PostUpgradePreflight() (*dto.ClusterUpgradePreflightResult, error) {
+	var req dto.ClusterUpgrade
+	if err := c.Ctx.ReadJSON(&req); err != nil {
+		return nil, err
+	}
+	return c.ClusterUpgradeService.Preflight(req)
+}
+
+// Rolling Migrate Cluster Container Runtime (Docker -> containerd)
+// @Tags clusters
+// @Summary Rolling migrate cluster container runtime to containerd
+// @Description Drain and migrate nodes one-by-one/in-batches from Docker to containerd
+// @Param request body dto.ClusterRuntimeMigrate true "request"
+// @Accept  json
+// @Produce  json
+// @Success 200
+// @Security ApiKeyAuth
+// @Router /clusters/runtime/migrate [post]
+func (c ClusterController) PostRuntimeMigrate() error {
+	var req dto.ClusterRuntimeMigrate
+	if err := c.Ctx.ReadJSON(&req); err != nil {
+		return err
+	}
+	operator := c.Ctx.Values().GetString("operator")
+	go kolog.Save(operator, constant.MIGRATE_CLUSTER_RUNTIME, req.ClusterName+"("+req.TargetRuntime+")")
+	return c.ClusterUpgradeService.MigrateRuntime(req)
+}
+
 // Delete Cluster
 // @Tags clusters
 // @Summary Delete a cluster

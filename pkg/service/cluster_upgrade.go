@@ -18,10 +18,13 @@ import (
 	"github.com/KubeOperator/KubeOperator/pkg/repository"
 	"github.com/KubeOperator/KubeOperator/pkg/service/cluster/adm"
 	"github.com/KubeOperator/KubeOperator/pkg/util/ansible"
+	clusterUtil "github.com/KubeOperator/KubeOperator/pkg/util/cluster"
 )
 
 type ClusterUpgradeService interface {
 	Upgrade(upgrade dto.ClusterUpgrade) error
+	Preflight(upgrade dto.ClusterUpgrade) (*dto.ClusterUpgradePreflightResult, error)
+	MigrateRuntime(req dto.ClusterRuntimeMigrate) error
 }
 
 func NewClusterUpgradeService() ClusterUpgradeService {
@@ -44,7 +47,7 @@ func (c *clusterUpgradeService) Upgrade(upgrade dto.ClusterUpgrade) error {
 	loginfo, _ := json.Marshal(upgrade)
 	logger.Log.WithFields(logrus.Fields{"cluster_upgrade_info": string(loginfo)}).Debugf("start to upgrade the cluster %s", upgrade.ClusterName)
 
-	cluster, err := c.clusterRepo.GetWithPreload(upgrade.ClusterName, []string{"SpecConf", "SpecNetwork", "SpecRuntime", "Nodes", "Nodes.Host", "Nodes.Host.Credential", "Nodes.Host.Zone", "MultiClusterRepositories"})
+	cluster, err := c.clusterRepo.GetWithPreload(upgrade.ClusterName, []string{"SpecConf", "SpecNetwork", "SpecRuntime", "Secret", "Nodes", "Nodes.Host", "Nodes.Host.Credential", "Nodes.Host.Zone", "MultiClusterRepositories"})
 	if err != nil {
 		return fmt.Errorf("can not get cluster %s error %s", upgrade.ClusterName, err.Error())
 	}
@@ -53,6 +56,21 @@ func (c *clusterUpgradeService) Upgrade(upgrade dto.ClusterUpgrade) error {
 	}
 	if cluster.Status != constant.StatusRunning && cluster.Status != constant.StatusFailed {
 		return fmt.Errorf("cluster status error %s", cluster.Status)
+	}
+
+	targetVersion := upgrade.Version
+	if targetVersion == "" {
+		targetVersion = cluster.UpgradeVersion
+	}
+	if targetVersion == "" {
+		return errors.New("UPGRADE_VERSION_REQUIRED")
+	}
+	// Always validate version skew & Docker>=1.24 compatibility before mutating state.
+	checkItems, _ := ValidateUpgradeVersionAndRuntime(cluster.Version, targetVersion, cluster.SpecRuntime.RuntimeType)
+	for _, item := range checkItems {
+		if item.Level == dto.PreflightLevelError {
+			return fmt.Errorf("upgrade preflight failed [%s]: %s", item.Name, item.Message)
+		}
 	}
 
 	tasklog, _ := c.taskLogService.GetByID(cluster.CurrentTaskID)
@@ -86,33 +104,274 @@ func (c *clusterUpgradeService) Upgrade(upgrade dto.ClusterUpgrade) error {
 		_ = c.msgService.SendMsg(constant.ClusterUpgrade, constant.Cluster, cluster, false, map[string]string{"errMsg": err.Error(), "detailName": cluster.Name})
 		return fmt.Errorf("create log error %s", err.Error())
 	}
-	if len(upgrade.Version) != 0 {
-		cluster.UpgradeVersion = upgrade.Version
+	cluster.UpgradeVersion = targetVersion
+	cluster.Status = constant.StatusUpgrading
+	cluster.CurrentTaskID = cluster.TaskLog.ID
+	if err := c.clusterRepo.Save(&cluster); err != nil {
+		_ = writer.Close()
+		_ = c.msgService.SendMsg(constant.ClusterUpgrade, constant.Cluster, cluster, false, map[string]string{"errMsg": err.Error(), "detailName": cluster.Name})
+		return fmt.Errorf("save cluster spec error %s", err.Error())
+	}
+
+	logger.Log.Infof("update db data of cluster %s successful, now start to upgrade cluster (strategy=%s)", cluster.Name, upgrade.NormalizedStrategy())
+	if upgrade.NormalizedStrategy() == dto.UpgradeStrategyLegacy {
+		go c.do(&cluster, writer)
+	} else {
+		go c.doRollingUpgrade(&cluster, upgrade, writer)
+	}
+	return nil
+}
+
+func (c *clusterUpgradeService) doRollingUpgrade(cluster *model.Cluster, req dto.ClusterUpgrade, writer io.WriteCloser) {
+	if writer != nil {
+		defer writer.Close()
+	}
+
+	fail := func(err error) {
+		logger.Log.Errorf("cluster %s rolling upgrade failed: %v", cluster.Name, err)
+		_ = c.taskLogService.End(&cluster.TaskLog, false, err.Error())
+		cluster.Status = constant.StatusFailed
+		cluster.Message = err.Error()
+		_ = c.clusterRepo.Save(cluster)
+		_ = c.msgService.SendMsg(constant.ClusterUpgrade, constant.Cluster, cluster, false, map[string]string{"errMsg": err.Error(), "detailName": cluster.Name})
+	}
+
+	oldManifest, err := adm.GetManiFestBy(cluster.Version)
+	if err != nil {
+		fail(fmt.Errorf("load current manifest %s failed: %w", cluster.Version, err))
+		return
+	}
+	newManifest, err := adm.GetManiFestBy(cluster.UpgradeVersion)
+	if err != nil {
+		fail(fmt.Errorf("load target manifest %s failed: %w", cluster.UpgradeVersion, err))
+		return
+	}
+
+	kubeClient, err := clusterUtil.NewClusterClient(cluster)
+	if err != nil {
+		fail(fmt.Errorf("create kubernetes client failed: %w", err))
+		return
+	}
+
+	masters, workers := adm.ExtractClusterRoles(*cluster)
+	if len(masters) == 0 {
+		fail(errors.New("cluster has no running master nodes"))
+		return
+	}
+
+	cfg := adm.RollingUpgradeConfig{
+		ClusterName:        cluster.Name,
+		CurrentVersion:     cluster.Version,
+		TargetVersion:      cluster.UpgradeVersion,
+		RuntimeType:        cluster.SpecRuntime.RuntimeType,
+		OldVars:            oldManifest.GetVars(),
+		NewVars:            newManifest.GetVars(),
+		Masters:            masters,
+		Workers:            workers,
+		MasterSSH:          adm.FirstMasterSSHConfig(*cluster),
+		MaxUnavailable:     req.NormalizedMaxUnavailable(),
+		DrainOptions:       adm.BuildDrainOptionsFromUpgrade(req),
+		SkipRuntimeUpgrade: req.SkipRuntimeUpgrade,
+	}
+
+	cluster.TaskLog.Phase = constant.TaskLogStatusRunning
+	_ = c.taskLogService.Save(&cluster.TaskLog)
+
+	runner := &adm.RollingRunner{
+		KobeFactory: adm.NewTargetKobeFactory(*cluster),
+		KubeClient:  kubeClient,
+		Writer:      writer,
+		OnProgress: func(details []model.TaskLogDetail) {
+			cluster.TaskLog.Phase = constant.TaskLogStatusRunning
+			cluster.TaskLog.Details = details
+			if err := c.taskLogService.Save(&cluster.TaskLog); err != nil {
+				logger.Log.Errorf("save rolling upgrade progress failed: %v", err)
+			}
+		},
+	}
+
+	details, err := runner.ExecuteUpgrade(context.Background(), cfg, cluster.TaskLog.Details)
+	cluster.TaskLog.Details = details
+	if err != nil {
+		fail(err)
+		return
+	}
+
+	if err := c.taskLogService.End(&cluster.TaskLog, true, ""); err != nil {
+		logger.Log.Infof("save task failed %v", err)
+	}
+	logger.Log.Infof("cluster %s rolling upgrade to %s successful!", cluster.Name, cluster.UpgradeVersion)
+	cluster.Status = constant.StatusRunning
+	cluster.Message = ""
+	cluster.CurrentTaskID = ""
+	cluster.Version = cluster.UpgradeVersion
+	_ = c.clusterRepo.Save(cluster)
+
+	if err := c.updateToolVersion(cluster.Version, cluster.ID); err != nil {
+		logger.Log.Infof("update tool version of cluster %s failed, err: %v", cluster.Name, err)
+	}
+	_ = c.msgService.SendMsg(constant.ClusterUpgrade, constant.Cluster, cluster, true, map[string]string{"detailName": cluster.Name})
+}
+
+func (c *clusterUpgradeService) MigrateRuntime(req dto.ClusterRuntimeMigrate) error {
+	if req.TargetRuntime == "" {
+		req.TargetRuntime = "containerd"
+	}
+	if req.TargetRuntime != "containerd" {
+		return fmt.Errorf("unsupported target runtime %q (only containerd is supported)", req.TargetRuntime)
+	}
+
+	cluster, err := c.clusterRepo.GetWithPreload(req.ClusterName, []string{"SpecConf", "SpecNetwork", "SpecRuntime", "Secret", "Nodes", "Nodes.Host", "Nodes.Host.Credential", "Nodes.Host.Zone", "MultiClusterRepositories"})
+	if err != nil {
+		return fmt.Errorf("can not get cluster %s error %s", req.ClusterName, err.Error())
+	}
+	if cluster.Source == constant.ClusterSourceExternal {
+		return errors.New("CLUSTER_IS_NOT_LOCAL")
+	}
+	if cluster.Status != constant.StatusRunning && cluster.Status != constant.StatusFailed {
+		return fmt.Errorf("cluster status error %s", cluster.Status)
+	}
+	if cluster.SpecRuntime.RuntimeType != "docker" {
+		return fmt.Errorf("cluster %s runtime is already %q (expected docker)", cluster.Name, cluster.SpecRuntime.RuntimeType)
+	}
+
+	tasklog, _ := c.taskLogService.GetByID(cluster.CurrentTaskID)
+	if tasklog.ID != "" {
+		cluster.TaskLog = tasklog
+	}
+	if cluster.TaskLog.Phase == constant.TaskLogStatusFailed && cluster.TaskLog.Type == constant.TaskLogTypeClusterRuntimeMigrate {
+		if err := c.taskLogService.RestartTask(&cluster, constant.TaskLogTypeClusterRuntimeMigrate); err != nil {
+			return err
+		}
+	} else {
+		if c.taskLogService.IsTaskOn(req.ClusterName) {
+			return errors.New("TASK_IN_EXECUTION")
+		}
+		cluster.TaskLog = model.TaskLog{
+			ClusterID: cluster.ID,
+			Type:      constant.TaskLogTypeClusterRuntimeMigrate,
+			Phase:     constant.TaskLogStatusWaiting,
+		}
+		if err := c.taskLogService.Save(&cluster.TaskLog); err != nil {
+			return fmt.Errorf("init runtime migrate tasklog failed: %w", err)
+		}
+	}
+
+	writer, err := ansible.CreateAnsibleLogWriterWithId(cluster.Name, cluster.TaskLog.ID)
+	if err != nil {
+		return fmt.Errorf("create log error %s", err.Error())
 	}
 	cluster.Status = constant.StatusUpgrading
 	cluster.CurrentTaskID = cluster.TaskLog.ID
 	if err := c.clusterRepo.Save(&cluster); err != nil {
-		_ = c.msgService.SendMsg(constant.ClusterUpgrade, constant.Cluster, cluster, false, map[string]string{"errMsg": err.Error(), "detailName": cluster.Name})
-		return fmt.Errorf("save cluster spec error %s", err.Error())
-	}
-	// 更新工具版本状态
-	if err := c.updateToolVersion(upgrade.Version, cluster.ID); err != nil {
-		logger.Log.Infof("update tool version of cluster %s failed, err: %v", cluster.Name, err)
+		_ = writer.Close()
+		return fmt.Errorf("save cluster status failed: %w", err)
 	}
 
-	logger.Log.Infof("update db data of cluster %s successful, now start to upgrade cluster", cluster.Name)
-	go c.do(&cluster, writer)
+	go c.doRuntimeMigrate(&cluster, req, writer)
 	return nil
 }
 
-func (c *clusterUpgradeService) do(cluster *model.Cluster, writer io.Writer) {
+func (c *clusterUpgradeService) doRuntimeMigrate(cluster *model.Cluster, req dto.ClusterRuntimeMigrate, writer io.WriteCloser) {
+	if writer != nil {
+		defer writer.Close()
+	}
+
+	fail := func(err error) {
+		logger.Log.Errorf("cluster %s runtime migration failed: %v", cluster.Name, err)
+		_ = c.taskLogService.End(&cluster.TaskLog, false, err.Error())
+		cluster.Status = constant.StatusFailed
+		cluster.Message = err.Error()
+		_ = c.clusterRepo.Save(cluster)
+		_ = c.msgService.SendMsg(constant.ClusterUpgrade, constant.Cluster, cluster, false, map[string]string{"errMsg": err.Error(), "detailName": cluster.Name})
+	}
+
+	kubeClient, err := clusterUtil.NewClusterClient(cluster)
+	if err != nil {
+		fail(fmt.Errorf("create kubernetes client failed: %w", err))
+		return
+	}
+
+	masters, workers := adm.ExtractClusterRoles(*cluster)
+	if len(masters) == 0 {
+		fail(errors.New("cluster has no running master nodes"))
+		return
+	}
+
+	containerdVer := req.ContainerdVersion
+	if containerdVer == "" {
+		if manifest, mErr := adm.GetManiFestBy(cluster.Version); mErr == nil {
+			containerdVer = manifest.GetVars()["containerd_version"]
+		}
+	}
+	if containerdVer == "" {
+		containerdVer = "1.6.28"
+	}
+
+	cfg := adm.RuntimeMigrateConfig{
+		ClusterName:       cluster.Name,
+		ClusterVersion:    cluster.Version,
+		ContainerdVersion: containerdVer,
+		Masters:           masters,
+		Workers:           workers,
+		MasterSSH:         adm.FirstMasterSSHConfig(*cluster),
+		MaxUnavailable:    req.NormalizedMaxUnavailable(),
+		DrainOptions:      adm.BuildDrainOptionsFromMigrate(req),
+	}
+
+	cluster.TaskLog.Phase = constant.TaskLogStatusRunning
+	_ = c.taskLogService.Save(&cluster.TaskLog)
+
+	runner := &adm.RollingRunner{
+		KobeFactory: adm.NewTargetKobeFactory(*cluster),
+		KubeClient:  kubeClient,
+		Writer:      writer,
+		OnProgress: func(details []model.TaskLogDetail) {
+			cluster.TaskLog.Phase = constant.TaskLogStatusRunning
+			cluster.TaskLog.Details = details
+			if err := c.taskLogService.Save(&cluster.TaskLog); err != nil {
+				logger.Log.Errorf("save runtime migration progress failed: %v", err)
+			}
+		},
+	}
+
+	details, err := runner.ExecuteRuntimeMigrate(context.Background(), cfg, cluster.TaskLog.Details)
+	cluster.TaskLog.Details = details
+	if err != nil {
+		fail(err)
+		return
+	}
+
+	if err := db.DB.Model(&model.ClusterSpecRuntime{}).
+		Where("cluster_id = ?", cluster.ID).
+		Updates(map[string]interface{}{"runtime_type": "containerd"}).Error; err != nil {
+		fail(fmt.Errorf("update cluster runtime_type to containerd failed: %w", err))
+		return
+	}
+
+	_ = c.taskLogService.End(&cluster.TaskLog, true, "")
+	cluster.Status = constant.StatusRunning
+	cluster.Message = ""
+	cluster.CurrentTaskID = ""
+	_ = c.clusterRepo.Save(cluster)
+	_ = c.msgService.SendMsg(constant.ClusterUpgrade, constant.Cluster, cluster, true, map[string]string{"detailName": cluster.Name})
+}
+
+func (c *clusterUpgradeService) do(cluster *model.Cluster, writer io.WriteCloser) {
+	if writer != nil {
+		defer writer.Close()
+	}
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	admCluster := adm.NewAnsibleHelper(*cluster, writer)
 	statusChan := make(chan adm.AnsibleHelper)
 	go c.doUpgrade(ctx, *admCluster, statusChan)
 	for {
 		result := <-statusChan
-		switch cluster.TaskLog.Phase {
+		cluster.TaskLog.Phase = result.Status
+		cluster.TaskLog.Message = result.Message
+		cluster.TaskLog.Details = result.LogDetail
+		switch result.Status {
 		case constant.TaskLogStatusSuccess:
 			if err := c.taskLogService.End(&cluster.TaskLog, true, ""); err != nil {
 				logger.Log.Infof("save task failed %v", err)
@@ -121,12 +380,14 @@ func (c *clusterUpgradeService) do(cluster *model.Cluster, writer io.Writer) {
 			cluster.Status = constant.StatusRunning
 			cluster.Message = result.Message
 			cluster.CurrentTaskID = ""
+			if cluster.UpgradeVersion != "" {
+				cluster.Version = cluster.UpgradeVersion
+			}
 			_ = c.clusterRepo.Save(cluster)
-
+			if err := c.updateToolVersion(cluster.Version, cluster.ID); err != nil {
+				logger.Log.Infof("update tool version of cluster %s failed, err: %v", cluster.Name, err)
+			}
 			_ = c.msgService.SendMsg(constant.ClusterUpgrade, constant.Cluster, cluster, true, map[string]string{"detailName": cluster.Name})
-			cluster.Version = cluster.UpgradeVersion
-			_ = db.DB.Save(&cluster).Error
-			cancel()
 			return
 		case constant.TaskLogStatusFailed:
 			if err := c.taskLogService.End(&cluster.TaskLog, false, result.Message); err != nil {
@@ -136,14 +397,9 @@ func (c *clusterUpgradeService) do(cluster *model.Cluster, writer io.Writer) {
 			cluster.Status = constant.StatusFailed
 			cluster.Message = result.Message
 			_ = c.clusterRepo.Save(cluster)
-
 			_ = c.msgService.SendMsg(constant.ClusterUpgrade, constant.Cluster, cluster, false, map[string]string{"errMsg": result.Message, "detailName": cluster.Name})
-			cancel()
 			return
 		default:
-			cluster.TaskLog.Phase = result.Status
-			cluster.TaskLog.Message = result.Message
-			cluster.TaskLog.Details = result.LogDetail
 			if err := c.taskLogService.Save(&cluster.TaskLog); err != nil {
 				logger.Log.Infof("save task failed %v", err)
 			}

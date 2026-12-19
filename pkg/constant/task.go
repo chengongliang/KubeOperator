@@ -3,7 +3,8 @@ package constant
 const (
 	TaskLogTypeClusterCreate     = "CLUSTER_CREATE"
 	TaskLogTypeClusterImport     = "CLUSTER_IMPORT"
-	TaskLogTypeClusterUpgrade    = "CLUSTER_UPGRADE"
+	TaskLogTypeClusterUpgrade        = "CLUSTER_UPGRADE"
+	TaskLogTypeClusterRuntimeMigrate = "CLUSTER_RUNTIME_MIGRATE"
 	TaskLogTypeClusterDelete     = "CLUSTER_DELEDE"
 	TaskLogTypeClusterNodeExtend = "CLUSTER_NODE_EXTEND"
 	TaskLogTypeClusterNodeShrink = "CLUSTER_NODE_SHRINK"
