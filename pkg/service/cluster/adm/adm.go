@@ -17,6 +17,7 @@ import (
 	"github.com/KubeOperator/KubeOperator/pkg/repository"
 	"github.com/KubeOperator/KubeOperator/pkg/service/cluster/adm/facts"
 	"github.com/KubeOperator/KubeOperator/pkg/util/kobe"
+	"github.com/KubeOperator/KubeOperator/pkg/util/ssh"
 )
 
 const (
@@ -54,20 +55,41 @@ type AnsibleHelper struct {
 	Message   string
 	LogDetail []model.TaskLogDetail
 
+	ClusterName           string
 	ClusterVersion        string
 	ClusterUpgradeVersion string
 	ClusterRuntime        string
+	EtcdBackupHost        *ssh.Config
 
 	Writer io.Writer
 	Kobe   kobe.Interface
 }
 
+// FirstMasterSSHConfig returns the SSH config of the first running master node.
+func FirstMasterSSHConfig(cluster model.Cluster) *ssh.Config {
+	for _, node := range cluster.Nodes {
+		if node.Role == constant.NodeRoleNameMaster && (node.Status == "" || node.Status == constant.StatusRunning) {
+			if node.Host.Ip != "" && node.Host.Credential.Username != "" {
+				cfg := node.ToSSHConfig()
+				return &cfg
+			}
+		}
+	}
+	return nil
+}
+
+func firstMasterSSHConfig(cluster model.Cluster) *ssh.Config {
+	return FirstMasterSSHConfig(cluster)
+}
+
 func NewAnsibleHelper(cluster model.Cluster, writer ...io.Writer) *AnsibleHelper {
 	c := &AnsibleHelper{
 		Status:                constant.TaskLogStatusRunning,
+		ClusterName:           cluster.Name,
 		ClusterVersion:        cluster.Version,
 		ClusterUpgradeVersion: cluster.UpgradeVersion,
 		ClusterRuntime:        cluster.SpecRuntime.RuntimeType,
+		EtcdBackupHost:        firstMasterSSHConfig(cluster),
 		LogDetail:             cluster.TaskLog.Details,
 	}
 	if writer != nil {

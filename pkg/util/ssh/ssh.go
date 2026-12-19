@@ -50,6 +50,7 @@ type Interface interface {
 	Run(cmd ...string) error
 	CombinedOutput(cmd ...string) ([]byte, error)
 	CopyFile(src, dst string) error
+	DownloadFile(remotePath, localPath string) error
 	WriteFile(src io.Reader, dst string) error
 	ReadFile(filename string) ([]byte, error)
 	Stat(p string) (os.FileInfo, error)
@@ -336,9 +337,84 @@ func (s *SSH) ReadFile(filename string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer f.Close()
 	data := new(bytes.Buffer)
 	_, err = f.WriteTo(data)
 	return data.Bytes(), err
+}
+
+func (s *SSH) DownloadFile(remotePath, localPath string) error {
+	if logger.Log != nil {
+		logger.Log.Infof("[%s] download %q to %q", s.addr, remotePath, localPath)
+	}
+
+	config := &ssh.ClientConfig{
+		User:            s.User,
+		Auth:            s.authMethods,
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+	}
+	client, err := s.dialer.Dial("tcp", s.addr, config)
+	if err != nil && s.Retry > 0 {
+		err = wait.Poll(5*time.Second, time.Duration(s.Retry)*5*time.Second, func() (bool, error) {
+			if client, err = s.dialer.Dial("tcp", s.addr, config); err != nil {
+				return false, err
+			}
+			return true, nil
+		})
+	}
+	if err != nil {
+		return fmt.Errorf("dial ssh %s failed: %w", s.addr, err)
+	}
+	defer client.Close()
+
+	sftpClient, err := sftp.NewClient(client)
+	if err != nil {
+		return fmt.Errorf("create sftp client failed: %w", err)
+	}
+	defer sftpClient.Close()
+
+	remoteFile, err := sftpClient.Open(remotePath)
+	if err != nil {
+		return fmt.Errorf("open remote file %s failed: %w", remotePath, err)
+	}
+	defer remoteFile.Close()
+
+	if err := os.MkdirAll(path.Dir(localPath), 0755); err != nil {
+		return fmt.Errorf("mkdir %s failed: %w", path.Dir(localPath), err)
+	}
+
+	tmpPath := localPath + ".tmp"
+	localFile, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	if err != nil {
+		return fmt.Errorf("create local temp file %s failed: %w", tmpPath, err)
+	}
+
+	buf := make([]byte, 32*1024)
+	written, copyErr := io.CopyBuffer(localFile, remoteFile, buf)
+	syncErr := localFile.Sync()
+	closeErr := localFile.Close()
+
+	if copyErr != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("stream download %s failed: %w", remotePath, copyErr)
+	}
+	if syncErr != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("sync local file %s failed: %w", tmpPath, syncErr)
+	}
+	if closeErr != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("close local file %s failed: %w", tmpPath, closeErr)
+	}
+	if written == 0 {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("downloaded file %s is empty", remotePath)
+	}
+	if err := os.Rename(tmpPath, localPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("rename %s to %s failed: %w", tmpPath, localPath, err)
+	}
+	return nil
 }
 
 func (s *SSH) LookPath(file string) (string, error) {

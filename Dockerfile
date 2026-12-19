@@ -1,69 +1,51 @@
-FROM golang:1.17 as stage-build
+ARG LEGACY_ASSETS_IMAGE=registry.cn-qingdao.aliyuncs.com/kubeoperator/server:v3.16.4-amd64
+
+FROM ${LEGACY_ASSETS_IMAGE} AS legacy-assets
+
+FROM golang:1.22 AS stage-build
 LABEL stage=stage-build
 WORKDIR /build/ko
-ARG GOPROXY
-ARG GOARCH
-ARG XPACK
+ARG GOPROXY=https://goproxy.cn,direct
+ARG GOARCH=amd64
+ARG XPACK=no
 
 ENV GO111MODULE=on \
     GOPROXY=$GOPROXY \
-    CGO_ENABLED=1 \
+    CGO_ENABLED=0 \
     GOOS=linux \
     GOARCH=$GOARCH
-
-RUN apt-get update && apt-get install unzip
 
 COPY go.mod go.sum ./
 RUN go mod download
 
-RUN cd /tmp \
-    && wget https://kubeoperator.oss-cn-beijing.aliyuncs.com/go-bindata/v3.1.3/go-bindata.zip \
-    && unzip go-bindata.zip  \
-    && cd go-bindata-3.1.3 \
-    && go build \
-    && cd go-bindata \
-    && go build \
-    && cp go-bindata /go/bin
-
-RUN export PATH=$PATH:$GOPATH/bin
-
 COPY . .
-RUN make build_server_linux GOARCH=$GOARCH
+RUN make build_server_linux GOARCH=$GOARCH && \
+    cp -r "$(go list -m -f '{{.Dir}}' github.com/fairwindsops/polaris)/checks" /build/ko/dist/checks
 
-RUN if [ "$XPACK" = "yes" ] ; then  cd xpack && sed -i 's/ ..\/KubeOperator/ \..\/..\/ko/g' go.mod && make build_linux GOARCH=$GOARCH && cp -r dist/* ../dist/  ; fi
+RUN if [ "$XPACK" = "yes" ] ; then cd xpack && sed -i 's/ ..\/KubeOperator/ \..\/..\/ko/g' go.mod && make build_linux GOARCH=$GOARCH && cp -r dist/* ../dist/ ; fi
 
 FROM ubuntu:20.04
-ARG GOARCH
+ARG GOARCH=amd64
+ARG KUBECTL_VERSION=v1.28.15
+ARG KUBECTL_BASE_URL=https://dl.k8s.io/release
 
-RUN apt-get update && \
-    apt -y upgrade && \
-    apt-get -y install wget curl git iputils-ping
-RUN setcap cap_net_raw=+ep /bin/ping
+RUN DEBIAN_FRONTEND=noninteractive apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get -y install --no-install-recommends ca-certificates wget curl git iputils-ping libcap2-bin tzdata && \
+    rm -rf /var/lib/apt/lists/* && \
+    setcap cap_net_raw=+ep /bin/ping
 
-WORKDIR /usr/local/bin
+COPY --from=legacy-assets /usr/local/bin/validator_linux_* /usr/local/bin/
+COPY --from=legacy-assets /usr/local/bin/encrypt_linux_* /usr/local/bin/
+COPY --from=legacy-assets /usr/local/bin/velero /usr/local/bin/velero
+COPY --from=stage-build /build/ko/dist/checks /checks
 
-RUN wget https://fit2cloud-support.oss-cn-beijing.aliyuncs.com/xpack-license/validator_linux_$GOARCH && chmod +x validator_linux_$GOARCH
-RUN wget https://kubeoperator.oss-cn-beijing.aliyuncs.com/ko-encrypt/encrypt_linux_$GOARCH && chmod +x encrypt_linux_$GOARCH
-
-WORKDIR /tmp
-
-RUN wget https://kubeoperator.oss-cn-beijing.aliyuncs.com/polaris/4.1.0/polaris.tar.gz \
-    && tar zxvf ./polaris.tar.gz \
-    && mv ./polaris-4.1.0/checks/ /checks
-
-RUN wget https://dl.k8s.io/v1.18.6/kubernetes-client-linux-$GOARCH.tar.gz && tar -zvxf kubernetes-client-linux-$GOARCH.tar.gz \
-    && cp ./kubernetes/client/bin/* /usr/local/bin \
-    && chmod +x /usr/local/bin/kubectl
-
-RUN wget https://kubeoperator.oss-cn-beijing.aliyuncs.com/velero/v1.9.1/velero-v1.9.1-linux-$GOARCH.tar.gz && tar -zxvf velero-v1.9.1-linux-$GOARCH.tar.gz \
-    && cp ./velero-v1.9.1-linux-$GOARCH/velero /usr/local/bin \
-    && chmod +x /usr/local/bin/velero
+RUN wget -qO /usr/local/bin/kubectl "${KUBECTL_BASE_URL}/${KUBECTL_VERSION}/bin/linux/${GOARCH}/kubectl" && \
+    chmod +x /usr/local/bin/kubectl /usr/local/bin/velero /usr/local/bin/validator_linux_* /usr/local/bin/encrypt_linux_*
 
 WORKDIR /
 
-COPY --from=stage-build /build/ko/dist/etc /etc/
 COPY --from=stage-build /usr/local/go/lib/time/zoneinfo.zip /opt/zoneinfo.zip
-ENV ZONEINFO /opt/zoneinfo.zip
+ENV ZONEINFO=/opt/zoneinfo.zip
 
 COPY --from=stage-build /build/ko/dist/etc /etc/
 COPY --from=stage-build /build/ko/dist/usr /usr/

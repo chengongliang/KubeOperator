@@ -3,7 +3,7 @@ package service
 import (
 	"encoding/json"
 	"errors"
-	"io/ioutil"
+	"io"
 	"os"
 	"time"
 
@@ -27,6 +27,7 @@ type CLusterBackupFileService interface {
 	Create(creation dto.ClusterBackupFileCreate) (*dto.ClusterBackupFile, error)
 	Batch(op dto.ClusterBackupFileOp) error
 	Backup(creation dto.ClusterBackupFileCreate) error
+	BackupSync(creation dto.ClusterBackupFileCreate) error
 	Restore(restore dto.ClusterBackupFileRestore) error
 	Delete(name string) error
 	LocalRestore(clusterName string, file []byte) error
@@ -148,14 +149,14 @@ func (c cLusterBackupFileService) Delete(name string) error {
 	}
 }
 
-func (c cLusterBackupFileService) Backup(creation dto.ClusterBackupFileCreate) error {
+func (c cLusterBackupFileService) prepareBackup(creation dto.ClusterBackupFileCreate) (model.Cluster, dto.ClusterBackupFileCreate, *model.TaskLog, error) {
 	isON := c.taskLogService.IsTaskOn(creation.ClusterName)
 	if isON {
-		return errors.New("TASK_IN_EXECUTION")
+		return model.Cluster{}, creation, nil, errors.New("TASK_IN_EXECUTION")
 	}
 	cluster, err := c.clusterRepo.GetWithPreload(creation.ClusterName, []string{"SpecConf", "SpecNetwork", "SpecRuntime", "Secret", "Nodes", "Nodes.Host", "Nodes.Host.Credential"})
 	if err != nil {
-		return err
+		return model.Cluster{}, creation, nil, err
 	}
 
 	now := time.Now()
@@ -166,77 +167,101 @@ func (c cLusterBackupFileService) Backup(creation dto.ClusterBackupFileCreate) e
 
 	task, err := c.taskLogService.NewTerminalTask(cluster.ID, constant.TaskLogTypeBackup)
 	if err != nil {
-		return err
+		return model.Cluster{}, creation, nil, err
 	}
 	cluster.TaskLog = *task
 	cluster.CurrentTaskID = task.ID
 	_ = c.clusterRepo.Save(&cluster)
 
-	go c.doBackup(cluster, creation, task)
+	return cluster, creation, task, nil
+}
+
+func (c cLusterBackupFileService) Backup(creation dto.ClusterBackupFileCreate) error {
+	cluster, preparedCreation, task, err := c.prepareBackup(creation)
+	if err != nil {
+		return err
+	}
+	go func() {
+		_ = c.doBackup(cluster, preparedCreation, task)
+	}()
 	return nil
 }
 
-func (c cLusterBackupFileService) doBackup(cluster model.Cluster, creation dto.ClusterBackupFileCreate, task *model.TaskLog) {
+func (c cLusterBackupFileService) BackupSync(creation dto.ClusterBackupFileCreate) error {
+	cluster, preparedCreation, task, err := c.prepareBackup(creation)
+	if err != nil {
+		return err
+	}
+	return c.doBackup(cluster, preparedCreation, task)
+}
+
+func (c cLusterBackupFileService) doBackup(cluster model.Cluster, creation dto.ClusterBackupFileCreate, task *model.TaskLog) error {
 	writer, err := ansible.CreateAnsibleLogWriterWithId(cluster.Name, task.ID)
 	if err != nil {
 		logger.Log.Errorf("create ansible log failed, error: %s", err.Error())
+	} else if closer, ok := writer.(io.Closer); ok {
+		defer closer.Close()
 	}
-	admCluster := adm.NewAnsibleHelper(cluster)
-	p := &backup.BackupClusterPhase{}
-	err = p.Run(admCluster.Kobe, writer)
-	if err != nil {
-		logger.Log.Errorf("run cluster log failed, error: %s", err.Error())
-		_ = c.taskLogService.End(task, false, err.Error())
-		cluster.CurrentTaskID = ""
-		_ = c.clusterRepo.Save(&cluster)
 
-		_ = c.msgService.SendMsg(constant.ClusterBackup, constant.Cluster, cluster, false, map[string]string{"errMsg": err.Error()})
-	} else {
-		_ = c.taskLogService.End(task, true, "")
+	defer func() {
 		cluster.CurrentTaskID = ""
 		_ = c.clusterRepo.Save(&cluster)
-		clusterBackupStrategy, err := c.clusterBackupStrategyRepository.Get(cluster.Name)
-		if err != nil {
-			logger.Log.Errorf("get backup strategy failed, error: %s", err.Error())
-			_ = c.msgService.SendMsg(constant.ClusterBackup, constant.Cluster, cluster, false, map[string]string{"errMsg": err.Error()})
-			return
-		}
-		backupAccount, err := c.backupAccountRepository.Get(clusterBackupStrategy.BackupAccount.Name)
-		if err != nil {
-			logger.Log.Errorf("get backup account failed, error: %s", err.Error())
-			_ = c.msgService.SendMsg(constant.ClusterBackup, constant.Cluster, cluster, false, map[string]string{"errMsg": err.Error()})
-			return
-		}
-		vars := make(map[string]interface{})
-		if err := json.Unmarshal([]byte(backupAccount.Credential), &vars); err != nil {
-			logger.Log.Errorf("backup account credential json.Unmarshal failed, error: %s", err.Error())
-		}
-		vars["type"] = backupAccount.Type
-		vars["bucket"] = backupAccount.Bucket
-		client, err := cloud_storage.NewCloudStorageClient(vars)
-		if err != nil {
-			logger.Log.Errorf("cloud storage new client failed, error: %s", err.Error())
-			_ = c.msgService.SendMsg(constant.ClusterBackup, constant.Cluster, cluster, false, map[string]string{"errMsg": err.Error()})
-			return
-		}
-		srcFilePath := constant.BackupDir + "/" + cluster.Name + "/" + constant.BackupFileDefaultName
-		_, err = client.Upload(srcFilePath, creation.Folder)
-		if err != nil {
-			logger.Log.Errorf("backup file upload failed, error: %s", err.Error())
-			_ = c.msgService.SendMsg(constant.ClusterBackup, constant.Cluster, cluster, false, map[string]string{"errMsg": err.Error()})
-			return
-		}
-		creation.ClusterBackupStrategyID = clusterBackupStrategy.ID
-		_, err = c.Create(creation)
-		if err != nil {
-			logger.Log.Errorf("backup file create failed, error: %s", err.Error())
-			_ = c.msgService.SendMsg(constant.ClusterBackup, constant.Cluster, cluster, false, map[string]string{"errMsg": err.Error()})
-			return
-		} else {
-			go c.deleteBackupFile(cluster.Name)
-			_ = c.msgService.SendMsg(constant.ClusterBackup, constant.Cluster, cluster, true, map[string]string{})
-		}
+	}()
+
+	failBackup := func(err error) error {
+		_ = c.taskLogService.End(task, false, err.Error())
+		_ = c.msgService.SendMsg(constant.ClusterBackup, constant.Cluster, cluster, false, map[string]string{"errMsg": err.Error()})
+		return err
 	}
+
+	admCluster := adm.NewAnsibleHelper(cluster)
+	p := &backup.BackupClusterPhase{
+		ClusterName: cluster.Name,
+		SSHConfig:   admCluster.EtcdBackupHost,
+	}
+	if err := p.Run(admCluster.Kobe, writer); err != nil {
+		logger.Log.Errorf("run cluster backup failed, error: %s", err.Error())
+		return failBackup(err)
+	}
+
+	clusterBackupStrategy, err := c.clusterBackupStrategyRepository.Get(cluster.Name)
+	if err != nil {
+		logger.Log.Errorf("get backup strategy failed, error: %s", err.Error())
+		return failBackup(err)
+	}
+	backupAccount, err := c.backupAccountRepository.Get(clusterBackupStrategy.BackupAccount.Name)
+	if err != nil {
+		logger.Log.Errorf("get backup account failed, error: %s", err.Error())
+		return failBackup(err)
+	}
+	vars := make(map[string]interface{})
+	if err := json.Unmarshal([]byte(backupAccount.Credential), &vars); err != nil {
+		logger.Log.Errorf("backup account credential json.Unmarshal failed, error: %s", err.Error())
+		return failBackup(err)
+	}
+	vars["type"] = backupAccount.Type
+	vars["bucket"] = backupAccount.Bucket
+	client, err := cloud_storage.NewCloudStorageClient(vars)
+	if err != nil {
+		logger.Log.Errorf("cloud storage new client failed, error: %s", err.Error())
+		return failBackup(err)
+	}
+	srcFilePath := constant.BackupDir + "/" + cluster.Name + "/" + constant.BackupFileDefaultName
+	_, err = client.Upload(srcFilePath, creation.Folder)
+	if err != nil {
+		logger.Log.Errorf("backup file upload failed, error: %s", err.Error())
+		return failBackup(err)
+	}
+	creation.ClusterBackupStrategyID = clusterBackupStrategy.ID
+	if _, err = c.Create(creation); err != nil {
+		logger.Log.Errorf("backup file create failed, error: %s", err.Error())
+		return failBackup(err)
+	}
+
+	_ = c.taskLogService.End(task, true, "")
+	go c.deleteBackupFile(cluster.Name)
+	_ = c.msgService.SendMsg(constant.ClusterBackup, constant.Cluster, cluster, true, map[string]string{})
+	return nil
 }
 
 func (c cLusterBackupFileService) Restore(restore dto.ClusterBackupFileRestore) error {
@@ -282,6 +307,8 @@ func (c cLusterBackupFileService) doRestore(restore dto.ClusterBackupFileRestore
 	writer, err := ansible.CreateAnsibleLogWriterWithId(cluster.Name, cluster.TaskLog.ID)
 	if err != nil {
 		logger.Log.Errorf("create ansible log failed, error: %s", err.Error())
+	} else if closer, ok := writer.(io.Closer); ok {
+		defer closer.Close()
 	}
 
 	vars := make(map[string]interface{})
@@ -342,19 +369,10 @@ func (c cLusterBackupFileService) LocalRestore(clusterName string, file []byte) 
 
 	clusterPath := constant.BackupDir + "/" + clusterName
 	targetPath := clusterPath + "/" + constant.BackupFileDefaultName
-	if _, err := os.Stat(targetPath); err != nil {
-		if os.IsNotExist(err) {
-			if err := os.Mkdir(clusterPath, os.ModePerm); err != nil {
-				return err
-			}
-		} else {
-			return err
-		}
-	}
-	if _, err = os.Create(targetPath); err != nil {
+	if err := os.MkdirAll(clusterPath, 0755); err != nil {
 		return err
 	}
-	if err = ioutil.WriteFile(targetPath, file, 0775); err != nil {
+	if err = os.WriteFile(targetPath, file, 0644); err != nil {
 		return err
 	}
 
@@ -374,7 +392,13 @@ func (c cLusterBackupFileService) doLocalRestore(cluster model.Cluster, task *mo
 	writer, err := ansible.CreateAnsibleLogWriterWithId(cluster.Name, task.ID)
 	if err != nil {
 		logger.Log.Errorf("create ansible log failed, error: %s", err.Error())
+	} else if closer, ok := writer.(io.Closer); ok {
+		defer closer.Close()
 	}
+	defer func() {
+		cluster.CurrentTaskID = ""
+		_ = c.clusterRepo.Save(&cluster)
+	}()
 
 	admCluster := adm.NewAnsibleHelper(cluster)
 	p := &backup.RestoreClusterPhase{}

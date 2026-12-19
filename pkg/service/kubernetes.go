@@ -6,9 +6,8 @@ import (
 	"github.com/KubeOperator/KubeOperator/pkg/dto"
 	"github.com/KubeOperator/KubeOperator/pkg/repository"
 	clusterUtil "github.com/KubeOperator/KubeOperator/pkg/util/cluster"
-	"helm.sh/helm/v3/pkg/time"
-	policyv1beta1 "k8s.io/api/policy/v1beta1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
 	metricsclientset "k8s.io/metrics/pkg/client/clientset/versioned"
 )
 
@@ -175,21 +174,18 @@ func (k kubernetesService) EvictPod(req dto.Evict) error {
 		return err
 	}
 
-	rmPod := &policyv1beta1.Eviction{
-		TypeMeta: metav1.TypeMeta{
-			APIVersion: "policy/v1beta1",
-			Kind:       "Eviction",
-		},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              req.Name,
-			Namespace:         req.Namespace,
-			CreationTimestamp: metav1.Time(time.Now()),
-		},
-	}
-	if err := client.CoreV1().Pods(req.Namespace).EvictV1beta1(context.TODO(), rmPod); err != nil {
-		return err
-	}
-	return err
+	return EvictPodWithClient(context.TODO(), client, req.Namespace, req.Name)
+}
+
+// DetectEvictionAPIVersion delegates to clusterUtil.DetectEvictionAPIVersion.
+func DetectEvictionAPIVersion(client kubernetes.Interface) string {
+	return clusterUtil.DetectEvictionAPIVersion(client)
+}
+
+// EvictPodWithClient evicts a single pod using policy/v1 when supported and falling
+// back to policy/v1beta1 for legacy clusters (e.g. K8s 1.20).
+func EvictPodWithClient(ctx context.Context, client kubernetes.Interface, namespace, name string) error {
+	return clusterUtil.EvictPod(ctx, client, namespace, name, nil)
 }
 
 func (k kubernetesService) CreateSecret(req dto.SourceSecretCreate) error {

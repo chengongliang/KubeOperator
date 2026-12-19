@@ -3,7 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
-	"io/ioutil"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -98,12 +98,16 @@ func (c clusterHealthService) HealthCheck(clusterName string) (*dto.ClusterHealt
 
 	nodes, nodeResult := checkKubernetesNodeStatus(clu, client)
 	if nodeResult.Level == StatusError {
+		var ips []string
 		for _, node := range nodes {
 			for _, addr := range node.Status.Addresses {
 				if addr.Type == "InternalIP" {
-					nodeResult.AdjustValue += nodeResult.AdjustValue + addr.Address + ","
+					ips = append(ips, addr.Address)
 				}
 			}
+		}
+		if len(ips) > 0 {
+			nodeResult.AdjustValue = strings.Join(ips, ",")
 		}
 		results.Hooks = append(results.Hooks, nodeResult)
 		return &results, nil
@@ -114,7 +118,7 @@ func (c clusterHealthService) HealthCheck(clusterName string) (*dto.ClusterHealt
 	if routerResult.Level == StatusError {
 		isExist := false
 		for _, node := range nodes {
-			if _, ok := node.ObjectMeta.Labels["node-role.kubernetes.io/master"]; !ok {
+			if !clusterUtil.IsControlPlaneNode(node) {
 				continue
 			}
 			for _, addr := range node.Status.Addresses {
@@ -144,30 +148,39 @@ func checkHostSSHConnected(c model.Cluster) dto.ClusterHealthHook {
 		Level: StatusSuccess,
 	}
 	aliveMaster := 0
+	var mu sync.Mutex
 	wg := sync.WaitGroup{}
 	for i := range c.Nodes {
 		wg.Add(1)
 		go func(n int) {
 			defer wg.Done()
 			if err := ipaddr.Ping(c.Nodes[n].Host.Ip); err != nil {
+				mu.Lock()
 				result.Level = StatusWarning
 				result.Msg += fmt.Sprintf("Ping %s failed: %s,", c.Nodes[n].Host.Ip, err.Error())
+				mu.Unlock()
 				return
 			}
 			sshCfg := c.Nodes[n].ToSSHConfig()
 			sshClient, err := ssh.New(&sshCfg)
 			if err != nil {
+				mu.Lock()
 				result.Level = StatusWarning
 				result.Msg += fmt.Sprintf("SSH %s failed: %s,", c.Nodes[n].Host.Ip, err.Error())
+				mu.Unlock()
 				return
 			}
 			if err := sshClient.Ping(); err != nil {
+				mu.Lock()
 				result.Level = StatusWarning
 				result.Msg += fmt.Sprintf("SSH ping %s failed: %s,", c.Nodes[n].Host.Ip, err.Error())
+				mu.Unlock()
 				return
 			}
 			if c.Nodes[n].Role == constant.NodeRoleNameMaster {
+				mu.Lock()
 				aliveMaster++
+				mu.Unlock()
 			}
 		}(i)
 	}
@@ -382,7 +395,7 @@ func (c clusterHealthService) recoverKubeRouter(m model.Cluster, ri *dto.Cluster
 		}
 		isExist := false
 		for _, node := range kubeNodes.Items {
-			if _, ok := node.ObjectMeta.Labels["node-role.kubernetes.io/master"]; !ok {
+			if !clusterUtil.IsControlPlaneNode(node) {
 				continue
 			}
 			for _, addr := range node.Status.Addresses {
@@ -422,14 +435,7 @@ func (c clusterHealthService) recoverNodeStatus(m model.Cluster, ri *dto.Cluster
 	var nodeIDs []string
 	alivedIP := strings.Split(adjustValue, ",")
 	if len(adjustValue) != 0 {
-		for _, node := range nodes {
-			for _, ip := range alivedIP {
-				if ip != "" && ip == node.Host.Ip {
-					continue
-				}
-			}
-			nodeIDs = append(nodeIDs, node.ID)
-		}
+		nodeIDs = findMissingNodeIDsByIP(nodes, alivedIP)
 	} else {
 		client, err := clusterUtil.NewClusterClient(&m)
 		if err != nil {
@@ -458,26 +464,48 @@ func (c clusterHealthService) recoverNodeStatus(m model.Cluster, ri *dto.Cluster
 			nodeIDs = append(nodeIDs, node.ID)
 		}
 	}
-	if err := db.DB.Model(&model.ClusterNode{}).Where("id in (?)", nodeIDs).Updates(map[string]interface{}{"status": constant.StatusLost, "dirty": true}).Error; err != nil {
-		ri.Result = StatusFailed
-		ri.Msg = err.Error()
-		return
+	if len(nodeIDs) > 0 {
+		if err := db.DB.Model(&model.ClusterNode{}).Where("id in (?)", nodeIDs).Updates(map[string]interface{}{"status": constant.StatusLost, "dirty": true}).Error; err != nil {
+			ri.Result = StatusFailed
+			ri.Msg = err.Error()
+			return
+		}
 	}
 	ri.Result = StatusRecoverd
+}
+
+func findMissingNodeIDsByIP(nodes []model.ClusterNode, aliveIPs []string) []string {
+	aliveSet := make(map[string]struct{}, len(aliveIPs))
+	for _, ip := range aliveIPs {
+		ip = strings.TrimSpace(ip)
+		if ip != "" {
+			aliveSet[ip] = struct{}{}
+		}
+	}
+	var missing []string
+	for _, node := range nodes {
+		if _, ok := aliveSet[node.Host.Ip]; !ok {
+			missing = append(missing, node.ID)
+		}
+	}
+	return missing
 }
 
 func GetClusterStatusByAPI(addr string, cluster *model.Cluster) (bool, string) {
 	reqURL := fmt.Sprintf("https://%s/livez", addr)
 	conf, err := clusterUtil.LoadConnConf(cluster, addr)
 	if err != nil {
-		_, _ = false, fmt.Sprintf("load cluster config error %s", err.Error())
+		return false, fmt.Sprintf("load cluster config error %s", err.Error())
 	}
 	tls2, err := rest.TransportFor(conf)
 	if err != nil {
-		_, _ = false, fmt.Sprintf("config transport error %s", err.Error())
+		return false, fmt.Sprintf("config transport error %s", err.Error())
 	}
 	client := &http.Client{Timeout: 1 * time.Second, Transport: tls2}
-	request, _ := http.NewRequest("GET", reqURL, nil)
+	request, err := http.NewRequest("GET", reqURL, nil)
+	if err != nil {
+		return false, fmt.Sprintf("create request error %s", err.Error())
+	}
 	response, err := client.Do(request)
 	if err != nil {
 		return false, fmt.Sprintf("Https get error %s", err.Error())
@@ -486,6 +514,6 @@ func GetClusterStatusByAPI(addr string, cluster *model.Cluster) (bool, string) {
 	if response.StatusCode == 200 {
 		return true, ""
 	}
-	s, _ := ioutil.ReadAll(response.Body)
+	s, _ := io.ReadAll(response.Body)
 	return false, fmt.Sprintf("Api check error %s", string(s))
 }

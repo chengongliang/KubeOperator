@@ -16,8 +16,9 @@ func downloadKubeconfig(ctx context.Context) {
 	clusterService := service.NewClusterService()
 	str, err := clusterService.GetKubeconfig(clusterName)
 	if err != nil {
-		_, _ = ctx.JSON(err)
 		ctx.StatusCode(http.StatusInternalServerError)
+		_, _ = ctx.JSON(err)
+		return
 	}
 	_, _ = ctx.WriteString(str)
 }
@@ -25,9 +26,9 @@ func downloadKubeconfig(ctx context.Context) {
 func generateCaptcha(ctx context.Context) {
 	c, err := captcha.CreateCaptcha()
 	if err != nil {
-		_, _ = ctx.JSON(err)
 		ctx.StatusCode(http.StatusInternalServerError)
+		_, _ = ctx.JSON(err)
+		return
 	}
 	_, _ = ctx.JSON(&c)
-
 }

@@ -119,15 +119,16 @@ func (c clusterNodeRepository) AllMaster(clusterId string) ([]model.ClusterNode,
 func (c clusterNodeRepository) Delete(id string) error {
 	node := model.ClusterNode{ID: id}
 	tx := db.DB.Begin()
-	if err := db.DB.Preload("Host").First(&node).Error; err != nil {
+	if err := tx.Preload("Host").First(&node).Error; err != nil {
+		tx.Rollback()
 		return err
 	}
-	if err := db.DB.Delete(&node).Error; err != nil {
+	if err := tx.Delete(&node).Error; err != nil {
 		tx.Rollback()
 		return err
 	}
 	node.Host.ClusterID = ""
-	if err := tx.Save(node.Host).Error; err != nil {
+	if err := tx.Save(&node.Host).Error; err != nil {
 		tx.Rollback()
 		return err
 	}
@@ -142,7 +143,7 @@ func (c clusterNodeRepository) Save(node *model.ClusterNode) error {
 		}
 	} else {
 		if err := db.DB.Save(node).Error; err != nil {
-			return nil
+			return err
 		}
 	}
 	return nil
@@ -151,13 +152,13 @@ func (c clusterNodeRepository) Save(node *model.ClusterNode) error {
 func (c clusterNodeRepository) BatchSave(nodes []*model.ClusterNode) error {
 	tx := db.DB.Begin()
 	for i := range nodes {
-		if db.DB.NewRecord(nodes[i]) {
-			if err := db.DB.Create(nodes[i]).Error; err != nil {
+		if tx.NewRecord(nodes[i]) {
+			if err := tx.Create(nodes[i]).Error; err != nil {
 				tx.Rollback()
 				return err
 			}
 		} else {
-			if err := db.DB.Save(nodes[i]).Error; err != nil {
+			if err := tx.Save(nodes[i]).Error; err != nil {
 				tx.Rollback()
 				return err
 			}

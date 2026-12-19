@@ -82,6 +82,9 @@ func (c clusterNodeService) batchCreate(cluster *model.Cluster, currentNodes []m
 }
 
 func (c *clusterNodeService) addWorkInit(cluster *model.Cluster, nodes []model.ClusterNode, writer io.Writer, operation string) {
+	if closer, ok := writer.(io.Closer); ok && closer != nil {
+		defer closer.Close()
+	}
 	var (
 		newNodeIDs []string
 		newHostIDs []string
@@ -110,16 +113,13 @@ func (c *clusterNodeService) addWorkInit(cluster *model.Cluster, nodes []model.C
 	)
 	for _, n := range nodes {
 		nodeIds = append(nodeIds, n.ID)
+		nodeNames = append(nodeNames, n.Name)
 	}
 
 	if err := db.DB.Model(&model.ClusterNode{}).Where("id in (?)", nodeIds).
 		Updates(map[string]interface{}{"Status": constant.StatusInitializing, "CurrentTaskID": cluster.TaskLog.ID}).Error; err != nil {
 		c.updateNodeStatus(cluster, constant.ClusterAddWorker, constant.StatusFailed, newNodeIDs, err)
-	}
-
-	for _, n := range nodes {
-		nodeIds = append(nodeIds, n.ID)
-		nodeNames = append(nodeNames, n.Name)
+		return
 	}
 	admCluster := adm.NewAnsibleHelperWithNewWorker(*cluster, nodeNames, writer)
 	statusChan := make(chan adm.AnsibleHelper)
@@ -136,7 +136,7 @@ func (c *clusterNodeService) addWorkInit(cluster *model.Cluster, nodes []model.C
 		switch result.Status {
 		case constant.TaskLogStatusSuccess:
 			cancel()
-			c.updateNodeStatus(cluster, constant.ClusterAddWorker, constant.StatusRunning, nodeIds, fmt.Errorf(result.Message))
+			c.updateNodeStatus(cluster, constant.ClusterAddWorker, constant.StatusRunning, nodeIds, nil)
 			cluster.CurrentTaskID = ""
 			_ = c.clusterRepo.Save(cluster)
 			return

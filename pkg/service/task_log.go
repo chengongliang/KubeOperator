@@ -185,17 +185,10 @@ func (c *taskLogService) GetTaskLogByID(clusterId, logId string) (*dto.Logs, err
 	if err != nil {
 		return nil, err
 	}
-	var chunk []byte
-	for {
-		buffer := make([]byte, 1024)
-		n, err := r.Read(buffer)
-		if err != nil && err != io.EOF {
-			return nil, err
-		}
-		if n == 0 {
-			break
-		}
-		chunk = append(chunk, buffer[:n]...)
+	defer r.Close()
+	chunk, err := io.ReadAll(r)
+	if err != nil {
+		return nil, err
 	}
 	return &dto.Logs{Msg: string(chunk)}, nil
 }
@@ -205,17 +198,10 @@ func (c *taskLogService) GetTaskLogByName(clusterName, logId string) (*dto.Logs,
 	if err != nil {
 		return nil, err
 	}
-	var chunk []byte
-	for {
-		buffer := make([]byte, 1024)
-		n, err := r.Read(buffer)
-		if err != nil && err != io.EOF {
-			return nil, err
-		}
-		if n == 0 {
-			break
-		}
-		chunk = append(chunk, buffer[:n]...)
+	defer r.Close()
+	chunk, err := io.ReadAll(r)
+	if err != nil {
+		return nil, err
 	}
 	return &dto.Logs{Msg: string(chunk)}, nil
 }
@@ -339,7 +325,7 @@ func (c *taskLogService) End(log *model.TaskLog, success bool, message string) e
 	}
 	log.Message = message
 
-	return db.DB.Save(log).Error
+	return c.Save(log)
 }
 
 func (c taskLogService) RestartTask(cluster *model.Cluster, operation string) error {

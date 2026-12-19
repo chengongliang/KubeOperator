@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"errors"
 	"strings"
 	"time"
 
@@ -10,20 +11,47 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 )
 
-const (
-	cmd = "sudo /usr/local/bin/kubectl get sa -A | grep ko-admin &> /dev/null && sudo /usr/local/bin/kubectl -n kube-system describe secret $(sudo /usr/local/bin/kubectl -n kube-system get secret | grep ko-admin | awk '{print $1}') | grep token: | awk '{print $2}'"
-)
+// tokenFetchCmd supports both K8s <1.24 auto-created SA secrets and K8s 1.24+
+// explicit kubernetes.io/service-account-token secrets (auto-creating ko-admin-token
+// if the ko-admin ServiceAccount exists without a static token secret).
+const tokenFetchCmd = `sh -c '
+set -e
+KUBECTL="sudo /usr/local/bin/kubectl"
+$KUBECTL -n kube-system get sa ko-admin >/dev/null 2>&1
+TOKEN=$($KUBECTL -n kube-system get secret ko-admin-token -o jsonpath="{.data.token}" 2>/dev/null | base64 -d 2>/dev/null || true)
+if [ -z "$TOKEN" ]; then
+  LEGACY=$($KUBECTL -n kube-system get secret -o name 2>/dev/null | grep "^secret/ko-admin" | head -n 1 || true)
+  if [ -n "$LEGACY" ]; then
+    TOKEN=$($KUBECTL -n kube-system get "$LEGACY" -o jsonpath="{.data.token}" 2>/dev/null | base64 -d 2>/dev/null || true)
+  fi
+fi
+if [ -z "$TOKEN" ]; then
+  $KUBECTL apply -f - >/dev/null 2>&1 <<EOF
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ko-admin-token
+  namespace: kube-system
+  annotations:
+    kubernetes.io/service-account.name: ko-admin
+type: kubernetes.io/service-account-token
+EOF
+  sleep 1
+  TOKEN=$($KUBECTL -n kube-system get secret ko-admin-token -o jsonpath="{.data.token}" 2>/dev/null | base64 -d 2>/dev/null || true)
+fi
+printf "%s" "$TOKEN"
+'`
 
 func GetClusterToken(client ssh.Interface) (string, error) {
 	result := ""
 	if err := wait.Poll(5*time.Second, 1*time.Minute, func() (done bool, err error) {
-		buf, err := client.CombinedOutput(cmd)
-		if err != nil || len(buf) == 0 {
+		buf, err := client.CombinedOutput(tokenFetchCmd)
+		token := strings.TrimSpace(string(buf))
+		if err != nil || token == "" {
 			logger.Log.Error("can not get kubernetes token ,retry after 5 second")
 			return false, nil
 		}
-		result = string(buf)
-		result = strings.Replace(result, "\n", "", -1)
+		result = token
 		return true, nil
 	}); err != nil {
 		return "", err
@@ -32,15 +60,15 @@ func GetClusterToken(client ssh.Interface) (string, error) {
 }
 
 func GetClusterTokenWithoutRetry(client ssh.Interface) (string, error) {
-	result := ""
-	buf, err := client.CombinedOutput(cmd)
+	buf, err := client.CombinedOutput(tokenFetchCmd)
 	if err != nil {
 		return "", err
 	}
-	result = string(buf)
-	result = strings.Replace(result, "\n", "", -1)
-
-	return result, nil
+	token := strings.TrimSpace(string(buf))
+	if token == "" {
+		return "", errors.New("kubernetes token is empty")
+	}
+	return token, nil
 }
 
 func GenerateKubeadmToken() string {

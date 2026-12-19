@@ -59,7 +59,7 @@ func (ca *ClusterAdm) Upgrade(aHelper *AnsibleHelper) error {
 
 func (ca *ClusterAdm) getUpgradeCurrentTask(aHelper *AnsibleHelper) *model.TaskLogDetail {
 	if len(aHelper.LogDetail) == 0 {
-		return &model.TaskLogDetail{
+		taskItem := &model.TaskLogDetail{
 			Task:          ca.upgradeHandlers[0].name(),
 			Status:        constant.TaskLogStatusRunning,
 			LastProbeTime: time.Now().Unix(),
@@ -67,10 +67,13 @@ func (ca *ClusterAdm) getUpgradeCurrentTask(aHelper *AnsibleHelper) *model.TaskL
 			EndTime:       time.Now().Unix(),
 			Message:       "",
 		}
+		aHelper.LogDetail = append(aHelper.LogDetail, *taskItem)
+		return taskItem
 	}
 	for _, task := range aHelper.LogDetail {
 		if task.Status == constant.TaskLogStatusFailed || task.Status == constant.TaskLogStatusRunning {
-			return &task
+			t := task
+			return &t
 		}
 	}
 	return nil
@@ -110,7 +113,10 @@ func (ca *ClusterAdm) EnsureUpgradeTaskStart(aHelper *AnsibleHelper) error {
 
 func (ca *ClusterAdm) EnsureBackupETCD(aHelper *AnsibleHelper) error {
 	time.Sleep(5 * time.Second)
-	phase := backup.BackupClusterPhase{}
+	phase := backup.BackupClusterPhase{
+		ClusterName: aHelper.ClusterName,
+		SSHConfig:   aHelper.EtcdBackupHost,
+	}
 	return phase.Run(aHelper.Kobe, aHelper.Writer)
 }
 func (ca *ClusterAdm) EnsureUpgradeRuntime(aHelper *AnsibleHelper) error {
@@ -131,10 +137,14 @@ func (ca *ClusterAdm) EnsureUpgradeRuntime(aHelper *AnsibleHelper) error {
 	}
 	oldVersion := oldVars[runtimeVersionKey]
 	newVersion := newVars[runtimeVersionKey]
-	_, _ = fmt.Fprintf(aHelper.Writer, "%s -> %s", oldVersion, newVersion)
+	if aHelper.Writer != nil {
+		_, _ = fmt.Fprintf(aHelper.Writer, "%s -> %s\n", oldVersion, newVersion)
+	}
 	newer := version.IsNewerThan(newVersion, oldVersion)
 	if !newer {
-		_, _ = fmt.Fprintln(aHelper.Writer, "runtime version is newest.skip upgrade")
+		if aHelper.Writer != nil {
+			_, _ = fmt.Fprintln(aHelper.Writer, "runtime version is newest.skip upgrade")
+		}
 		return nil
 	}
 	aHelper.Kobe.SetVar(runtimeVersionKey, newVersion)
@@ -153,10 +163,14 @@ func (ca *ClusterAdm) EnsureUpgradeETCD(aHelper *AnsibleHelper) error {
 	var etcdVersionKey = "etcd_version"
 	oldVersion := oldVars[etcdVersionKey]
 	newVersion := newVars[etcdVersionKey]
-	_, _ = fmt.Fprintf(aHelper.Writer, "%s -> %s", oldVersion, newVersion)
+	if aHelper.Writer != nil {
+		_, _ = fmt.Fprintf(aHelper.Writer, "%s -> %s\n", oldVersion, newVersion)
+	}
 	newer := version.IsNewerThan(newVersion, oldVersion)
 	if !newer {
-		_, _ = fmt.Fprintln(aHelper.Writer, "etcd version is newest.skip upgrade")
+		if aHelper.Writer != nil {
+			_, _ = fmt.Fprintln(aHelper.Writer, "etcd version is newest.skip upgrade")
+		}
 		return nil
 	}
 	aHelper.Kobe.SetVar(etcdVersionKey, newVersion)
@@ -164,12 +178,10 @@ func (ca *ClusterAdm) EnsureUpgradeETCD(aHelper *AnsibleHelper) error {
 }
 func (ca *ClusterAdm) EnsureUpgradeKubernetes(aHelper *AnsibleHelper) error {
 	time.Sleep(5 * time.Second)
-	index := strings.Index(aHelper.ClusterUpgradeVersion, "-")
 	phase := upgrade.UpgradeClusterPhase{
-		Version: aHelper.ClusterUpgradeVersion[:index],
+		Version: version.StripSuffix(aHelper.ClusterUpgradeVersion),
 	}
 	return phase.Run(aHelper.Kobe, aHelper.Writer)
-
 }
 func (ca *ClusterAdm) EnsureUpdateCertificates(aHelper *AnsibleHelper) error {
 	time.Sleep(5 * time.Second)

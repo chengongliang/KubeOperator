@@ -12,20 +12,28 @@ import (
 	"github.com/spf13/viper"
 )
 
-var Log *logrus.Logger
+var Log = logrus.New()
 
 type MineFormatter struct{}
 
 const TimeFormat = "2006-01-02 15:04:05"
 
 func (s *MineFormatter) Format(entry *logrus.Entry) ([]byte, error) {
-	var cstSh, _ = time.LoadLocation("Asia/Shanghai")
-	funcion := strings.ReplaceAll(entry.Caller.Function, "github.com/KubeOperator/KubeOperator/", "")
+	cstSh, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil || cstSh == nil {
+		cstSh = time.Local
+	}
+	funcion := ""
+	line := 0
+	if entry.Caller != nil {
+		funcion = strings.ReplaceAll(entry.Caller.Function, "github.com/KubeOperator/KubeOperator/", "")
+		line = entry.Caller.Line
+	}
 	if len(entry.Data) == 0 {
-		msg := fmt.Sprintf("[%s] [%s] %s (%s: %d) \n", time.Now().In(cstSh).Format(TimeFormat), strings.ToUpper(entry.Level.String()), entry.Message, funcion, entry.Caller.Line)
+		msg := fmt.Sprintf("[%s] [%s] %s (%s: %d) \n", time.Now().In(cstSh).Format(TimeFormat), strings.ToUpper(entry.Level.String()), entry.Message, funcion, line)
 		return []byte(msg), nil
 	}
-	msg := fmt.Sprintf("[%s] [%s] %s (%s: %d) {%v} \n", time.Now().In(cstSh).Format(TimeFormat), strings.ToUpper(entry.Level.String()), entry.Message, funcion, entry.Caller.Line, entry.Data)
+	msg := fmt.Sprintf("[%s] [%s] %s (%s: %d) {%v} \n", time.Now().In(cstSh).Format(TimeFormat), strings.ToUpper(entry.Level.String()), entry.Message, funcion, line, entry.Data)
 	return []byte(msg), nil
 }
 

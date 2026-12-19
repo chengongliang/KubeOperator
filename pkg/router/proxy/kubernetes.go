@@ -4,22 +4,19 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"io/ioutil"
+	"io"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"strings"
 
+	"github.com/KubeOperator/KubeOperator/pkg/constant"
 	"github.com/KubeOperator/KubeOperator/pkg/controller/kolog"
 	"github.com/KubeOperator/KubeOperator/pkg/repository"
 	clusterUtil "github.com/KubeOperator/KubeOperator/pkg/util/cluster"
-	"k8s.io/client-go/rest"
-
-	"github.com/KubeOperator/KubeOperator/pkg/constant"
-	"github.com/KubeOperator/KubeOperator/pkg/dto"
-	"github.com/dgrijalva/jwt-go"
 	"github.com/kataras/iris/v12"
 	"github.com/kataras/iris/v12/context"
+	"k8s.io/client-go/rest"
 )
 
 func KubernetesClientProxy(ctx context.Context) {
@@ -62,7 +59,7 @@ func KubernetesClientProxy(ctx context.Context) {
 		}
 		return nil
 	}
-	if ctx.Method() != "GET" {
+	if ctx.Method() != http.MethodGet {
 		saveSystemLogs(ctx, clusterName)
 	}
 
@@ -78,16 +75,20 @@ func saveSystemLogs(ctx context.Context, clusterName string) {
 		valueMap   map[string]interface{}
 	)
 
-	operator := getOperator(ctx)
+	operator := ctx.Values().GetString("operator")
 	_ = ctx.ReadJSON(&bodyStruct)
 	if bodyStruct != nil {
 		buf, _ := json.Marshal(bodyStruct)
-		ctx.Request().Body = ioutil.NopCloser(bytes.NewBuffer(buf))
+		ctx.Request().Body = io.NopCloser(bytes.NewBuffer(buf))
 		valueMap, _ = bodyStruct.(map[string]interface{})
 	}
 
 	proxyPath := ctx.Params().Get("p")
-	tmpPath = proxyPath[(strings.Index(proxyPath, "/v1/") + 4):]
+	if idx := strings.Index(proxyPath, "/v1/"); idx >= 0 {
+		tmpPath = proxyPath[idx+4:]
+	} else {
+		tmpPath = strings.TrimPrefix(proxyPath, "/")
+	}
 	if strings.Contains(tmpPath, "/") {
 		itemvalue := strings.Split(tmpPath, "/")
 		if len(itemvalue) < 4 {
@@ -127,25 +128,4 @@ func goSaveLogs(askParam, clusterName, operator, deleteConstant, createConstant 
 			}
 		}
 	}
-}
-
-func getOperator(ctx context.Context) string {
-	var u dto.SessionUser
-	j := ctx.Values().Get("jwt")
-	if j != nil {
-		j := j.(*jwt.Token)
-		foobar := j.Claims.(jwt.MapClaims)
-		js, _ := json.Marshal(foobar)
-		_ = json.Unmarshal(js, &u)
-	} else {
-		session := constant.Sess.Start(ctx)
-		sessionUser := session.Get(constant.SessionUserKey)
-		if sessionUser == nil {
-			ctx.StatusCode(http.StatusUnauthorized)
-			ctx.StopExecution()
-			return ""
-		}
-		u = sessionUser.(*dto.Profile).User
-	}
-	return u.Name
 }

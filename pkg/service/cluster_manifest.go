@@ -2,15 +2,14 @@ package service
 
 import (
 	"encoding/json"
-	"strconv"
-	"strings"
+	"sort"
 
 	"github.com/KubeOperator/KubeOperator/pkg/db"
-	"github.com/KubeOperator/KubeOperator/pkg/logger"
-
 	"github.com/KubeOperator/KubeOperator/pkg/dto"
+	"github.com/KubeOperator/KubeOperator/pkg/logger"
 	"github.com/KubeOperator/KubeOperator/pkg/model"
 	"github.com/KubeOperator/KubeOperator/pkg/repository"
+	versionUtil "github.com/KubeOperator/KubeOperator/pkg/util/version"
 )
 
 type ClusterManifestService interface {
@@ -141,7 +140,7 @@ func (c clusterManifestService) ListByLargeVersion() ([]dto.ClusterManifestGroup
 		var clusterManifestGroup dto.ClusterManifestGroup
 		clusterManifestGroup.LargeVersion = largeVersion.Version
 		var manifests []model.ClusterManifest
-		db.DB.Where("version LIKE ?", "%"+largeVersion.Version+"%").Find(&manifests)
+		db.DB.Where("version LIKE ?", largeVersion.Version+".%").Find(&manifests)
 		if len(manifests) == 0 {
 			continue
 		}
@@ -190,60 +189,20 @@ func (c clusterManifestService) ListByLargeVersion() ([]dto.ClusterManifestGroup
 }
 
 func sortManifest(arr []dto.ClusterManifest) []dto.ClusterManifest {
-	for i := 0; i < len(arr)-1; i++ {
-		for j := i + 1; j <= len(arr)-1; j++ {
-			if !compareVersion(arr[i], arr[j]) {
-				arr[j], arr[i] = arr[i], arr[j]
-			}
-		}
-	}
+	sort.Slice(arr, func(i, j int) bool {
+		return compareVersion(arr[i], arr[j])
+	})
 	return arr
 }
 
-func getKoVersion(manifest dto.ClusterManifest) float64 {
-	koIndex := strings.Index(manifest.Name, "ko")
-	koVersionString := manifest.Name[koIndex+2:]
-	version, _ := strconv.ParseFloat(koVersionString, 64)
-	return version
-}
-
 func compareVersion(version1 dto.ClusterManifest, version2 dto.ClusterManifest) bool {
-
-	v1slice := getVersionSlice(version1)
-	v2slice := getVersionSlice(version2)
-
-	if getVersionNumber(v1slice[0]) > getVersionNumber(v2slice[0]) {
-		return true
-	} else if getVersionNumber(v1slice[0]) == getVersionNumber(v2slice[0]) {
-		if getVersionNumber(v1slice[1]) > getVersionNumber(v2slice[1]) {
-			return true
-		} else if getVersionNumber(v1slice[1]) == getVersionNumber(v2slice[1]) {
-			if getVersionNumber(v1slice[2]) > getVersionNumber(v2slice[2]) {
-				return true
-			} else if getVersionNumber(v1slice[2]) == getVersionNumber(v2slice[2]) {
-				if getKoVersion(version1) > getKoVersion(version2) {
-					return true
-				} else {
-					return false
-				}
-			} else {
-				return false
-			}
-		} else {
-			return false
-		}
-	} else {
-		return false
+	v1 := version1.Name
+	if v1 == "" {
+		v1 = version1.Version
 	}
-}
-
-func getVersionNumber(versionStr string) float64 {
-	version, _ := strconv.ParseFloat(versionStr, 64)
-	return version
-}
-
-func getVersionSlice(version dto.ClusterManifest) []string {
-	versionNumStr := strings.Replace(version.Version, "v", "", -1)
-	slice := strings.Split(versionNumStr, ".")
-	return slice
+	v2 := version2.Name
+	if v2 == "" {
+		v2 = version2.Version
+	}
+	return versionUtil.Compare(v1, v2) > 0
 }

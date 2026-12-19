@@ -143,13 +143,13 @@ func (c *clusterNodeService) Batch(clusterName string, item dto.NodeBatch) error
 	case constant.BatchOperationCreate:
 		return c.batchCreate(&cluster, currentNodes, item)
 	case constant.BatchOperationDelete:
-		if err := db.DB.Model(&model.ClusterNode{}).Where("name in (?)", item.Nodes).
+		if err := db.DB.Model(&model.ClusterNode{}).Where("cluster_id = ? AND name in (?)", cluster.ID, item.Nodes).
 			Updates(map[string]interface{}{"Status": constant.StatusTerminating, "Message": ""}).Error; err != nil {
 			logger.Log.Errorf("can not update node status %s", err.Error())
 			return err
 		}
 		var nodesForDelete []model.ClusterNode
-		if err := db.DB.Where("name in (?)", item.Nodes).
+		if err := db.DB.Where("cluster_id = ? AND name in (?)", cluster.ID, item.Nodes).
 			Preload("Host").
 			Preload("Host.Credential").
 			Preload("Host.Zone").
@@ -269,7 +269,7 @@ func (c *clusterNodeService) removeNodes(cluster *model.Cluster, item dto.NodeBa
 			return
 		}
 	}
-	if err := db.DB.Where("id in (?)", nodeIDs).Delete(&model.ClusterNode{}).Error; err != nil {
+	if err := db.DB.Where("cluster_id = ? AND id in (?)", cluster.ID, nodeIDs).Delete(&model.ClusterNode{}).Error; err != nil {
 		c.updateNodeStatus(cluster, constant.ClusterRemoveWorker, constant.StatusFailed, nodeIDs, err)
 		return
 	}
@@ -302,6 +302,8 @@ func (c *clusterNodeService) runDeleteWorkerPlaybook(cluster *model.Cluster, nod
 	writer, err := ansible.CreateAnsibleLogWriterWithId(cluster.Name, cluster.TaskLog.ID)
 	if err != nil {
 		logger.Log.Error(err)
+	} else {
+		defer writer.Close()
 	}
 	cluster.Nodes, _ = c.NodeRepo.List(cluster.Name)
 	inventory := cluster.ParseInventory()
@@ -346,10 +348,14 @@ func (c *clusterNodeService) Recreate(clusterName string, batch dto.NodeBatch) e
 	}
 
 	var nodes []model.ClusterNode
-	if err := db.DB.Where("current_task_id = ?", cluster.CurrentTaskID).Find(&nodes).Error; err != nil {
+	if err := db.DB.Where("cluster_id = ? AND current_task_id = ?", cluster.ID, cluster.CurrentTaskID).Find(&nodes).Error; err != nil {
 		return err
 	}
-	if err := db.DB.Model(&model.ClusterNode{}).Where("current_task_id = ?", batch.StatusID).
+	taskIDForUpdate := batch.StatusID
+	if taskIDForUpdate == "" {
+		taskIDForUpdate = cluster.CurrentTaskID
+	}
+	if err := db.DB.Model(&model.ClusterNode{}).Where("cluster_id = ? AND current_task_id = ?", cluster.ID, taskIDForUpdate).
 		Updates(map[string]interface{}{"Status": constant.StatusInitializing}).Error; err != nil {
 		return fmt.Errorf("can not update cluster status %s", err.Error())
 	}

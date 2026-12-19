@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"time"
 
@@ -32,14 +33,24 @@ func RunPlaybookAndGetResult(b kobe.Interface, playbookName, tag string, writer 
 		return err
 	}
 	// 读取 ansible 执行日志
+	var watchDone chan struct{}
 	if writer != nil {
+		watchDone = make(chan struct{})
 		go func() {
-			err = b.Watch(writer, taskId)
-			if err != nil {
-				logger.Log.Error(err)
+			defer close(watchDone)
+			if watchErr := b.Watch(writer, taskId); watchErr != nil {
+				logger.Log.Error(watchErr)
 			}
 		}()
 	}
+	defer func() {
+		if watchDone != nil {
+			select {
+			case <-watchDone:
+			case <-time.After(10 * time.Second):
+			}
+		}
+	}()
 	timeout := viper.GetInt("job.timeout")
 	if timeout < DefaultPhaseTimeoutMinute {
 		timeout = DefaultPhaseTimeoutMinute
@@ -51,24 +62,26 @@ func RunPlaybookAndGetResult(b kobe.Interface, playbookName, tag string, writer 
 		}
 		if res.Finished {
 			if res.Success {
+				if res.Content != "" {
+					if _, parseErr := kobe.ParseResult(res.Content); parseErr != nil {
+						return true, parseErr
+					}
+				}
+				return true, nil
+			}
+			if res.Content != "" {
 				result, err = kobe.ParseResult(res.Content)
 				if err != nil {
-					return true, err
+					return true, fmt.Errorf("playbook %s failed (taskId=%s): %s", playbookName, taskId, res.Content)
 				}
-			} else {
-				if res.Content != "" {
-					result, err = kobe.ParseResult(res.Content)
-					if err != nil {
-						return true, err
-					}
-					result.GatherFailedInfo()
-					if result.HostFailedInfo != nil && len(result.HostFailedInfo) > 0 {
-						by, _ := json.Marshal(&result.HostFailedInfo)
-						return true, errors.New(string(by))
-					}
+				result.GatherFailedInfo()
+				if len(result.HostFailedInfo) > 0 {
+					by, _ := json.Marshal(&result.HostFailedInfo)
+					return true, errors.New(string(by))
 				}
+				return true, fmt.Errorf("playbook %s failed (taskId=%s): %s", playbookName, taskId, res.Content)
 			}
-			return true, nil
+			return true, fmt.Errorf("playbook %s failed with empty output (taskId=%s)", playbookName, taskId)
 		}
 		return false, nil
 	})

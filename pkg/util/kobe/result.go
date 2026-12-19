@@ -47,24 +47,26 @@ func (r *Result) GatherFailedInfo() {
 	hostFailed := make(map[string]string)
 	for _, play := range r.Plays {
 		for _, task := range play.Tasks {
-			for name := range task.Hosts {
-				hostResult := task.Hosts[name]
-				val, ok := hostResult["failed"]
-				if !ok {
-					val, ok = hostResult["unreachable"]
+			for name, hostResult := range task.Hosts {
+				failed := isBoolTrue(hostResult["failed"]) || isBoolTrue(hostResult["unreachable"])
+				if !failed {
+					continue
 				}
-				hostFailed[name] = ""
-				if ok && val.(bool) {
-					b, err := json.Marshal(hostResult)
-					if err != nil {
-						hostFailed[name] = err.Error()
-					}
+				b, err := json.Marshal(hostResult)
+				if err != nil {
+					hostFailed[name] = err.Error()
+				} else {
 					hostFailed[name] = string(b)
 				}
 			}
 		}
 	}
 	r.HostFailedInfo = hostFailed
+}
+
+func isBoolTrue(v interface{}) bool {
+	b, ok := v.(bool)
+	return ok && b
 }
 
 func ParseResult(content string) (result Result, err error) {

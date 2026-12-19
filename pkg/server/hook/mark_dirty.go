@@ -20,7 +20,7 @@ var statleTaskStatus = []string{constant.TaskLogStatusSuccess, constant.TaskLogS
 func recoverClusterTask() error {
 	logger.Log.Info("Update status to failed caused by task cancel")
 	tx := db.DB.Begin()
-	if err := db.DB.Model(&model.Cluster{}).Where("status not in (?)", stableStatus).Updates(map[string]interface{}{
+	if err := tx.Model(&model.Cluster{}).Where("status not in (?)", stableStatus).Updates(map[string]interface{}{
 		"status":  constant.StatusFailed,
 		"message": constant.TaskCancel,
 	}).Error; err != nil {
@@ -28,7 +28,7 @@ func recoverClusterTask() error {
 		return err
 	}
 
-	if err := db.DB.Model(&model.TaskLog{}).Where("phase not in (?)", statleTaskStatus).Updates(map[string]interface{}{
+	if err := tx.Model(&model.TaskLog{}).Where("phase not in (?)", statleTaskStatus).Updates(map[string]interface{}{
 		"phase":    constant.TaskLogStatusFailed,
 		"message":  constant.TaskCancel,
 		"end_time": time.Now().Unix(),
@@ -71,7 +71,7 @@ func recoverClusterTask() error {
 	}
 
 	var nodes []model.ClusterNode
-	if err := db.DB.Where("status not in (?) AND status != ''", stableStatus).Find(&nodes).Error; err != nil {
+	if err := tx.Where("status not in (?) AND status != ''", stableStatus).Find(&nodes).Error; err != nil {
 		tx.Rollback()
 		return err
 	}

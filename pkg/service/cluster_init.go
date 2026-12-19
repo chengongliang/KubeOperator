@@ -46,6 +46,9 @@ type clusterInitService struct {
 }
 
 func (c clusterInitService) Init(cluster model.Cluster, writer io.Writer) {
+	if closer, ok := writer.(io.Closer); ok && closer != nil {
+		defer closer.Close()
+	}
 	cluster.TaskLog.Phase = constant.TaskLogStatusWaiting
 	_ = c.taskLogService.Save(&cluster.TaskLog)
 

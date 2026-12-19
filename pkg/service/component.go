@@ -182,6 +182,7 @@ func (c *componentService) Create(creation *dto.ComponentCreate) error {
 
 	if err := db.DB.Model(&model.ClusterSpecComponent{}).Where("id = ?", component.ID).
 		Updates(map[string]interface{}{"status": constant.StatusInitializing, "message": ""}).Error; err != nil {
+		_ = writer.Close()
 		_ = c.taskLogService.EndDetail(&task, component.Name, "component", constant.TaskLogStatusFailed, err.Error())
 		return err
 	}
@@ -191,6 +192,9 @@ func (c *componentService) Create(creation *dto.ComponentCreate) error {
 }
 
 func (c componentService) docreate(cluster *model.Cluster, task model.TaskLogDetail, component model.ClusterSpecComponent, vars map[string]interface{}, writer io.Writer) {
+	if closer, ok := writer.(io.Closer); ok && closer != nil {
+		defer closer.Close()
+	}
 	admCluster, err := c.loadAdmCluster(*cluster, component, vars, constant.StatusEnabled)
 	if err != nil {
 		_ = c.taskLogService.EndDetail(&task, component.Name, "component", constant.TaskLogStatusFailed, err.Error())
@@ -252,6 +256,7 @@ func (c componentService) Delete(clusterName, name string) error {
 
 	if err := db.DB.Model(&model.ClusterSpecComponent{}).Where("id = ?", component.ID).
 		Updates(map[string]interface{}{"status": constant.StatusTerminating, "message": ""}).Error; err != nil {
+		_ = writer.Close()
 		_ = c.taskLogService.EndDetail(&task, component.Name, "component", constant.TaskLogStatusFailed, err.Error())
 		return err
 	}
@@ -262,6 +267,9 @@ func (c componentService) Delete(clusterName, name string) error {
 }
 
 func (c componentService) dodelete(cluster *model.Cluster, task model.TaskLogDetail, component model.ClusterSpecComponent, writer io.Writer) {
+	if closer, ok := writer.(io.Closer); ok && closer != nil {
+		defer closer.Close()
+	}
 	admCluster, err := c.loadAdmCluster(*cluster, component, map[string]interface{}{}, constant.StatusDisabled)
 	if err != nil {
 		_ = c.taskLogService.EndDetail(&task, component.Name, "component", constant.TaskLogStatusFailed, err.Error())

@@ -9,6 +9,7 @@ import (
 	"github.com/KubeOperator/KubeOperator/pkg/model"
 	"github.com/KubeOperator/KubeOperator/pkg/util/net"
 	"github.com/pkg/errors"
+	v1 "k8s.io/api/core/v1"
 	extensionClientSet "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -51,6 +52,7 @@ func LoadConnConf(cluster *model.Cluster, availableHost string) (*rest.Config, e
 		connConf.Host = availableHost
 		connConf.BearerToken = cluster.Secret.KubernetesToken
 	case constant.AuthenticationModeCertificate:
+		connConf.Host = availableHost
 		connConf.CertData = []byte(cluster.Secret.CertDataStr)
 		connConf.KeyData = []byte(cluster.Secret.KeyDataStr)
 	case constant.AuthenticationModeConfigFile:
@@ -163,4 +165,14 @@ func PauseConfigApi(conf *string) (*api.Config, error) {
 		config.Contexts = map[string]*api.Context{}
 	}
 	return config, nil
+}
+
+// IsControlPlaneNode returns true when the node carries either the K8s 1.24+
+// control-plane role label or the legacy master role label.
+func IsControlPlaneNode(node v1.Node) bool {
+	if _, ok := node.ObjectMeta.Labels["node-role.kubernetes.io/control-plane"]; ok {
+		return true
+	}
+	_, ok := node.ObjectMeta.Labels["node-role.kubernetes.io/master"]
+	return ok
 }

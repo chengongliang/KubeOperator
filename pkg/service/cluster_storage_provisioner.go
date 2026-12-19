@@ -144,6 +144,7 @@ func (c clusterStorageProvisionerService) CreateStorageProvisioner(clusterName s
 
 	if err := db.DB.Model(&model.ClusterStorageProvisioner{}).Where("id = ?", dp.ID).
 		Updates(map[string]interface{}{"status": constant.StatusInitializing, "message": ""}).Error; err != nil {
+		_ = writer.Close()
 		_ = c.taskLogService.EndDetail(&task, dp.Name, "provisioner", constant.TaskLogStatusFailed, err.Error())
 		return err
 	}
@@ -153,6 +154,9 @@ func (c clusterStorageProvisionerService) CreateStorageProvisioner(clusterName s
 }
 
 func (c clusterStorageProvisionerService) docreate(cluster *model.Cluster, task model.TaskLogDetail, dp model.ClusterStorageProvisioner, vars map[string]interface{}, writer io.Writer) {
+	if closer, ok := writer.(io.Closer); ok && closer != nil {
+		defer closer.Close()
+	}
 	admCluster, err := c.loadAdmCluster(*cluster, dp, vars, constant.StatusEnabled)
 	if err != nil {
 		_ = c.taskLogService.EndDetail(&task, dp.Name, "provisioner", constant.TaskLogStatusFailed, err.Error())
@@ -224,6 +228,7 @@ func (c clusterStorageProvisionerService) DeleteStorageProvisioner(clusterName s
 
 	if err := db.DB.Model(&model.ClusterStorageProvisioner{}).Where("id = ?", provisioner.ID).
 		Updates(map[string]interface{}{"status": constant.StatusTerminating, "message": ""}).Error; err != nil {
+		_ = writer.Close()
 		_ = c.taskLogService.EndDetail(&task, provisioner.Name, "provisioner", constant.TaskLogStatusFailed, err.Error())
 		return err
 	}
@@ -234,6 +239,9 @@ func (c clusterStorageProvisionerService) DeleteStorageProvisioner(clusterName s
 }
 
 func (c clusterStorageProvisionerService) dodelete(cluster *model.Cluster, task model.TaskLogDetail, provisioner model.ClusterStorageProvisioner, vars map[string]interface{}, writer io.Writer) {
+	if closer, ok := writer.(io.Closer); ok && closer != nil {
+		defer closer.Close()
+	}
 	admCluster, err := c.loadAdmCluster(*cluster, provisioner, vars, constant.StatusDisabled)
 	if err != nil {
 		_ = c.taskLogService.EndDetail(&task, provisioner.Name, "provisioner", constant.TaskLogStatusFailed, err.Error())

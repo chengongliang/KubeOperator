@@ -36,6 +36,7 @@ func NewResourceProvider(c *Config) (*kube.ResourceProvider, error) {
 		connConf.Host = fmt.Sprintf("%s:%d", c.Host, c.Port)
 		connConf.BearerToken = c.Token
 	case constant.AuthenticationModeCertificate:
+		connConf.Host = fmt.Sprintf("%s:%d", c.Host, c.Port)
 		connConf.CertData = []byte(c.CertDataStr)
 		connConf.KeyData = []byte(c.KeyDataStr)
 	case constant.AuthenticationModeConfigFile:
@@ -62,7 +63,7 @@ func NewResourceProvider(c *Config) (*kube.ResourceProvider, error) {
 		return nil, err
 	}
 	config := NewPolarisConfig()
-	return kube.CreateResourceProviderFromAPI(context.Background(), api, "", &dynamicInterface, config)
+	return kube.CreateResourceProviderFromAPI(context.Background(), api, "", dynamicInterface, config)
 }
 
 func NewPolarisConfig() conf.Configuration {

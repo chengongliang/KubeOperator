@@ -333,7 +333,7 @@ func getKubeNodes(isKoImport bool, client *kubernetes.Clientset) ([]dto.NodesFro
 
 		var item dto.NodesFromK8s
 		item.Name = node.ObjectMeta.Name
-		if _, ok := node.ObjectMeta.Labels["node-role.kubernetes.io/master"]; ok {
+		if clusterUtil.IsControlPlaneNode(node) {
 			item.Role = "master"
 		} else {
 			item.Role = "worker"

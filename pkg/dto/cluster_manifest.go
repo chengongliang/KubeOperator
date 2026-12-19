@@ -30,45 +30,47 @@ type ClusterManifestGroup struct {
 func (c ClusterManifest) GetVars() map[string]string {
 	vars := make(map[string]string)
 	for _, v := range c.CoreVars {
-		if v.Name == "version" {
+		switch v.Name {
+		case "kubernetes", "version":
 			vars["kube_version"] = v.Version
-		}
-		if v.Name == "docker" {
+		case "docker":
 			vars["docker_version"] = v.Version
-		}
-		if v.Name == "etcd" {
+		case "etcd":
 			vars["etcd_version"] = v.Version
-		}
-		if v.Name == "containerd" {
+		case "containerd":
 			vars["containerd_version"] = v.Version
 		}
 	}
 	for _, v := range c.NetworkVars {
-		if v.Name == "calico" {
+		switch v.Name {
+		case "calico":
 			vars["calico_version"] = v.Version
-		}
-		if v.Name == "flanneld" {
+		case "flanneld":
 			vars["flannel_version"] = v.Version
+		case "cilium":
+			vars["cilium_version"] = v.Version
 		}
 	}
 	for _, v := range c.OtherVars {
-		if v.Name == "coredns" {
+		switch v.Name {
+		case "coredns":
 			vars["coredns_version"] = v.Version
-		}
-		if v.Name == "helm-v2" {
+		case "dns-cache":
+			vars["dns_cache_version"] = v.Version
+		case "helm-v2":
 			vars["helm_v2_version"] = v.Version
-		}
-		if v.Name == "helm-v3" {
+		case "helm-v3":
 			vars["helm_v3_version"] = v.Version
-		}
-		if v.Name == "ingress-nginx" {
+		case "ingress-nginx":
 			vars["nginx_ingress_version"] = v.Version
-		}
-		if v.Name == "traefik" {
+		case "traefik":
 			vars["traefik_ingress_version"] = v.Version
-		}
-		if v.Name == "metrics-server" {
+		case "metrics-server":
 			vars["metrics_server_version"] = v.Version
+		case "npd":
+			vars["npd_version"] = v.Version
+		case "metallb":
+			vars["metallb_version"] = v.Version
 		}
 	}
 	return vars

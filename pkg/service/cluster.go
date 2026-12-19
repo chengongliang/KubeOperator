@@ -379,6 +379,8 @@ func (c *clusterService) uninstallCluster(cluster *model.Cluster, force bool) {
 	writer, err := ansible.CreateAnsibleLogWriterWithId(cluster.Name, cluster.TaskLog.ID)
 	if err != nil {
 		logger.Log.Error(fmt.Sprintf("%+v", err))
+	} else {
+		defer writer.Close()
 	}
 
 	inventory := cluster.ParseInventory()
@@ -422,9 +424,11 @@ func (c *clusterService) uninstallCluster(cluster *model.Cluster, force bool) {
 func (c *clusterService) destroyCluster(cluster *model.Cluster, force bool) {
 	logger.Log.Infof("start to destroy cluster %s, isforce: %v", cluster.Name, force)
 
-	_, err := ansible.CreateAnsibleLogWriterWithId(cluster.Name, cluster.TaskLog.ID)
+	writer, err := ansible.CreateAnsibleLogWriterWithId(cluster.Name, cluster.TaskLog.ID)
 	if err != nil {
 		logger.Log.Error(fmt.Sprintf("%+v", err))
+	} else {
+		defer writer.Close()
 	}
 	plan, _ := c.planRepo.GetById(cluster.PlanID)
 	k := kotf.NewTerraform(&kotf.Config{Cluster: cluster.Name})

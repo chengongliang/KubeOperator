@@ -6,6 +6,7 @@ import (
 	"github.com/KubeOperator/KubeOperator/pkg/constant"
 	"github.com/KubeOperator/KubeOperator/pkg/db"
 	"github.com/KubeOperator/KubeOperator/pkg/logger"
+	"github.com/KubeOperator/KubeOperator/pkg/model"
 	"github.com/KubeOperator/KubeOperator/pkg/service"
 	kubeUtil "github.com/KubeOperator/KubeOperator/pkg/util/cluster"
 )
@@ -48,7 +49,7 @@ func (c *ClusterHealthCheck) Run() {
 			if err != nil {
 				logger.Log.Errorf("ping cluster %s api error %s", cs[i].Name, err.Error())
 				cs[i].Cluster.Status = constant.StatusLost
-				if err := db.DB.Save(&cs[i].Cluster.Status).Error; err != nil {
+				if err := db.DB.Model(&model.Cluster{}).Where("id = ?", cs[i].ID).Update("status", constant.StatusLost).Error; err != nil {
 					logger.Log.Errorf("save cluster %s status error %s", cs[i].Name, err.Error())
 					return
 				}
@@ -56,7 +57,7 @@ func (c *ClusterHealthCheck) Run() {
 			}
 			if cs[i].Cluster.Status == constant.StatusLost {
 				cs[i].Cluster.Status = constant.StatusRunning
-				if err := db.DB.Save(&cs[i].Cluster.Status).Error; err != nil {
+				if err := db.DB.Model(&model.Cluster{}).Where("id = ?", cs[i].ID).Update("status", constant.StatusRunning).Error; err != nil {
 					logger.Log.Errorf("save cluster %s status error %s", cs[i].Name, err.Error())
 					return
 				}

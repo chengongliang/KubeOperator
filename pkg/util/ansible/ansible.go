@@ -12,7 +12,7 @@ import (
 	uuid "github.com/satori/go.uuid"
 )
 
-func CreateAnsibleLogWriter(clusterName string) (string, io.Writer, error) {
+func CreateAnsibleLogWriter(clusterName string) (string, io.WriteCloser, error) {
 	logId := uuid.NewV4().String()
 	dirName := path.Join(constant.DefaultAnsibleLogDir, clusterName)
 	if !file.Exists(dirName) {
@@ -29,7 +29,7 @@ func CreateAnsibleLogWriter(clusterName string) (string, io.Writer, error) {
 	return logId, writer, nil
 }
 
-func CreateAnsibleLogWriterWithId(clusterName string, logId string) (io.Writer, error) {
+func CreateAnsibleLogWriterWithId(clusterName string, logId string) (io.WriteCloser, error) {
 	dirName := path.Join(constant.DefaultAnsibleLogDir, clusterName)
 	if !file.Exists(dirName) {
 		err := os.MkdirAll(dirName, 0755)
@@ -45,20 +45,20 @@ func CreateAnsibleLogWriterWithId(clusterName string, logId string) (io.Writer, 
 	return writer, nil
 }
 
-func GetAnsibleLogReader(clusterName string, logId string) (io.Reader, error) {
+func GetAnsibleLogReader(clusterName string, logId string) (io.ReadCloser, error) {
 	logPath := path.Join(constant.DefaultAnsibleLogDir, clusterName, fmt.Sprintf("%s.log", logId))
 	result, err := os.OpenFile(logPath, os.O_RDONLY, 0755)
 	if err != nil {
-		return result, errors.Wrap(err, fmt.Sprintf("get ansible log of cluster: %s logid: %s failed: %v", clusterName, logId, err))
+		return nil, errors.Wrap(err, fmt.Sprintf("get ansible log of cluster: %s logid: %s failed: %v", clusterName, logId, err))
 	}
 	return result, nil
 }
 
-func GetNodeAnsibleLogReader(clusterName string, nodeName string, logId string) (io.Reader, error) {
+func GetNodeAnsibleLogReader(clusterName string, nodeName string, logId string) (io.ReadCloser, error) {
 	logPath := path.Join(constant.DefaultAnsibleLogDir, clusterName, nodeName, fmt.Sprintf("%s.log", logId))
 	result, err := os.OpenFile(logPath, os.O_RDONLY, 0755)
 	if err != nil {
-		return result, errors.Wrap(err, fmt.Sprintf("get ansible log of cluster: %s node: %s logid: %s failed: %v", clusterName, nodeName, logId, err))
+		return nil, errors.Wrap(err, fmt.Sprintf("get ansible log of cluster: %s node: %s logid: %s failed: %v", clusterName, nodeName, logId, err))
 	}
 	return result, nil
 }

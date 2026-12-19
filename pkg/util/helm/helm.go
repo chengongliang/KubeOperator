@@ -83,8 +83,17 @@ func NewClient(config *Config) (*Client, error) {
 		cf.APIServer = &apiServer
 		cf.BearerToken = &config.BearerToken
 	case constant.AuthenticationModeCertificate:
-		cf.CertFile = &config.CertDataStr
-		cf.KeyFile = &config.KeyDataStr
+		apiServer := fmt.Sprintf("https://%s", config.Host)
+		cf.APIServer = &apiServer
+		certData := []byte(config.CertDataStr)
+		keyData := []byte(config.KeyDataStr)
+		cf.WrapConfigFn = func(rc *rest.Config) *rest.Config {
+			rc.Host = apiServer
+			rc.CertData = certData
+			rc.KeyData = keyData
+			rc.Insecure = true
+			return rc
+		}
 	case constant.AuthenticationModeConfigFile:
 		apiConfig, err := clusterUtil.PauseConfigApi(&config.ConfigContent)
 		if err != nil {
