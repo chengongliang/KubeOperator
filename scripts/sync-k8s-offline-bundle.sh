@@ -154,7 +154,7 @@ resolve_k8s_defaults() {
       PAUSE_VERSION="3.6"
     elif (( minor == 24 )); then
       PAUSE_VERSION="3.7"
-    elif (( minor <= 26 )); then
+    elif (( minor <= 25 )); then
       PAUSE_VERSION="3.8"
     elif (( minor <= 30 )); then
       PAUSE_VERSION="3.9"
