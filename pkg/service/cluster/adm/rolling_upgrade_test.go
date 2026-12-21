@@ -595,3 +595,96 @@ func TestRollingRunner_PreservesFirstMasterCustomizationsAndAllowCgroupV1(t *tes
 		t.Fatalf("expected failCgroupV1: false persisted in kubelet-config for K8s >= 1.35 allowCgroupV1, got:\n%s", kubeletData)
 	}
 }
+
+func TestRestoreFirstMasterCustomizations_NonNilOverwrittenAffinity(t *testing.T) {
+	ctx := context.Background()
+	edgeExclusion := &corev1.Affinity{
+		NodeAffinity: &corev1.NodeAffinity{
+			RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+				NodeSelectorTerms: []corev1.NodeSelectorTerm{{
+					MatchExpressions: []corev1.NodeSelectorRequirement{{
+						Key:      "node-role.kubernetes.io/edge",
+						Operator: corev1.NodeSelectorOpDoesNotExist,
+					}},
+				}},
+			},
+		},
+	}
+
+	cases := []struct {
+		name           string
+		afterUpgrade   *corev1.Affinity
+		expectRestored bool
+	}{
+		{
+			name:           "nil affinity",
+			afterUpgrade:   nil,
+			expectRestored: true,
+		},
+		{
+			name:           "empty non-nil affinity struct (kubeadm v1.29+)",
+			afterUpgrade:   &corev1.Affinity{},
+			expectRestored: true,
+		},
+		{
+			name: "overwritten with default nodeAffinity",
+			afterUpgrade: &corev1.Affinity{
+				NodeAffinity: &corev1.NodeAffinity{
+					RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+						NodeSelectorTerms: []corev1.NodeSelectorTerm{{
+							MatchExpressions: []corev1.NodeSelectorRequirement{{
+								Key:      "kubernetes.io/os",
+								Operator: corev1.NodeSelectorOpIn,
+								Values:   []string{"linux"},
+							}},
+						}},
+					},
+				},
+			},
+			expectRestored: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := fake.NewSimpleClientset(&appsv1.DaemonSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "kube-proxy", Namespace: "kube-system"},
+				Spec: appsv1.DaemonSetSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{Affinity: edgeExclusion.DeepCopy()},
+					},
+				},
+			})
+
+			var logs []string
+			logf := func(format string, args ...interface{}) {
+				logs = append(logs, format)
+			}
+
+			snap := snapshotFirstMasterCustomizations(ctx, client, logf)
+			if snap.kubeProxyAffinity == nil {
+				t.Fatalf("expected kube-proxy affinity to be snapshotted")
+			}
+
+			// Simulate kubeadm upgrade apply overwriting kube-proxy affinity
+			ds, err := client.AppsV1().DaemonSets("kube-system").Get(ctx, "kube-proxy", metav1.GetOptions{})
+			if err != nil {
+				t.Fatalf("get kube-proxy failed: %v", err)
+			}
+			ds.Spec.Template.Spec.Affinity = tc.afterUpgrade
+			if _, err := client.AppsV1().DaemonSets("kube-system").Update(ctx, ds, metav1.UpdateOptions{}); err != nil {
+				t.Fatalf("update kube-proxy failed: %v", err)
+			}
+
+			restoreFirstMasterCustomizations(ctx, client, snap, false, logf)
+
+			got, err := client.AppsV1().DaemonSets("kube-system").Get(ctx, "kube-proxy", metav1.GetOptions{})
+			if err != nil {
+				t.Fatalf("get restored kube-proxy failed: %v", err)
+			}
+			if !reflect.DeepEqual(got.Spec.Template.Spec.Affinity, edgeExclusion) {
+				t.Fatalf("expected affinity restored to edgeExclusion:\n got: %+v\nwant: %+v", got.Spec.Template.Spec.Affinity, edgeExclusion)
+			}
+		})
+	}
+}

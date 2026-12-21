@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -408,17 +409,29 @@ func restoreFirstMasterCustomizations(
 	defer cancel()
 
 	if snap.kubeProxyAffinity != nil {
-		ds, err := client.AppsV1().DaemonSets("kube-system").Get(restoreCtx, "kube-proxy", metav1.GetOptions{})
-		if err != nil {
-			logf("[rolling-upgrade] warning: unable to fetch kube-system/kube-proxy to restore affinity: %v", err)
-		} else if ds.Spec.Template.Spec.Affinity == nil {
+		var lastErr error
+		for attempt := 0; attempt < 3; attempt++ {
+			ds, err := client.AppsV1().DaemonSets("kube-system").Get(restoreCtx, "kube-proxy", metav1.GetOptions{})
+			if err != nil {
+				lastErr = fmt.Errorf("fetch kube-system/kube-proxy: %w", err)
+				break
+			}
+			if reflect.DeepEqual(ds.Spec.Template.Spec.Affinity, snap.kubeProxyAffinity) {
+				lastErr = nil
+				break
+			}
 			dsCopy := ds.DeepCopy()
 			dsCopy.Spec.Template.Spec.Affinity = snap.kubeProxyAffinity.DeepCopy()
 			if _, err := client.AppsV1().DaemonSets("kube-system").Update(restoreCtx, dsCopy, metav1.UpdateOptions{}); err != nil {
-				logf("[rolling-upgrade] warning: failed to restore kube-system/kube-proxy affinity: %v", err)
-			} else {
-				logf("[rolling-upgrade] restored custom kube-system/kube-proxy DaemonSet affinity after first-master upgrade")
+				lastErr = err
+				continue
 			}
+			lastErr = nil
+			logf("[rolling-upgrade] restored custom kube-system/kube-proxy DaemonSet affinity after first-master upgrade")
+			break
+		}
+		if lastErr != nil {
+			logf("[rolling-upgrade] warning: failed to restore kube-system/kube-proxy affinity: %v", lastErr)
 		}
 	}
 
