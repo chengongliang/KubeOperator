@@ -142,7 +142,7 @@ func (c *clusterNodeService) addWorkInit(cluster *model.Cluster, nodes []model.C
 			return
 		case constant.TaskLogStatusFailed:
 			cancel()
-			c.updateNodeStatus(cluster, constant.ClusterAddWorker, constant.StatusFailed, nodeIds, fmt.Errorf(result.Message))
+			c.updateNodeStatus(cluster, constant.ClusterAddWorker, constant.StatusFailed, nodeIds, fmt.Errorf("%s", result.Message))
 			return
 		}
 	}

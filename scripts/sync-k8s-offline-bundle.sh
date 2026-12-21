@@ -10,13 +10,12 @@
 #   NEXUS_USER=admin NEXUS_PASS='***' ./scripts/sync-k8s-offline-bundle.sh --k8s v1.28.15
 #
 # Examples:
-#   # Dry-run plan for K8s v1.28.15 + etcd v3.5.12 + containerd 1.7.13
-#   ./scripts/sync-k8s-offline-bundle.sh \
-#     --k8s v1.28.15 --etcd v3.5.12 --containerd 1.7.13 --crictl v1.28.0 --runc v1.1.12 --cni v1.3.0 --dry-run
+#   # Dry-run plan for latest K8s v1.38.0 with all recommended runtime/etcd/CNI deps
+#   ./scripts/sync-k8s-offline-bundle.sh --k8s v1.38.0 --with-recommended-deps --dry-run
 #
 #   # Pull images from internal mirror (e.g. Harbor/Aliyun) and re-tag to canonical registry.k8s.io
 #   NEXUS_USER=admin NEXUS_PASS='...' ./scripts/sync-k8s-offline-bundle.sh \
-#     --k8s v1.28.15 \
+#     --k8s v1.38.0 --with-recommended-deps \
 #     --source-image-repo registry.aliyuncs.com/google_containers \
 #     --nexus-url http://<ko-host>:8081/repository/binary-k8s-raw
 
@@ -43,6 +42,8 @@ DRY_RUN=false
 SKIP_IMAGES=false
 SKIP_K8S_BIN=false
 SKIP_EXISTING=false
+WITH_RECOMMENDED_DEPS=false
+CONTAINERD_STATIC=false
 CONTAINER_CLI=""
 
 usage() {
@@ -50,7 +51,7 @@ usage() {
 Usage: sync-k8s-offline-bundle.sh [options]
 
 Options:
-  --k8s <version>                 Kubernetes version, e.g. v1.28.15 (required unless only syncing runtime/etcd)
+  --k8s <version>                 Kubernetes version, e.g. v1.38.0 (required unless only syncing runtime/etcd)
   --arch <arch>                   Target CPU arch: amd64 | arm64 (default: amd64)
   --nexus-url <url>               Nexus hosted raw repo base URL
                                   (or set $NEXUS_RAW_URL, e.g. http://<ko-host>:8081/repository/binary-k8s-raw)
@@ -63,11 +64,13 @@ Options:
   --source-image-repo <repo>      Registry/mirror to pull K8s images from (default: auto k8s.gcr.io or registry.k8s.io)
   --target-image-repo <repo>      Image repo tag written inside .tar archives (default: auto k8s.gcr.io <1.25, registry.k8s.io >=1.25)
   --pause-version <ver>           Override pause image tag (default: auto-matched to --k8s per ansible/variables.yml)
-  --etcd <version>                Also sync etcd tarball, e.g. v3.5.12
-  --containerd <version>          Also sync containerd tarball, e.g. 1.7.13 (no leading 'v')
-  --crictl <version>              Also sync crictl tarball, e.g. v1.28.0
-  --runc <version>                Also sync runc binary, e.g. v1.1.12
-  --cni <version>                 Also sync CNI plugins tarball, e.g. v1.3.0
+  --with-recommended-deps         Auto-fill matching etcd/containerd/crictl/runc/CNI versions for --k8s (v1.21..v1.38)
+  --containerd-static             Download containerd-static tarball (recommended for containerd 2.x on older glibc hosts)
+  --etcd <version>                Also sync etcd tarball, e.g. v3.7.3
+  --containerd <version>          Also sync containerd tarball, e.g. 2.4.3 (no leading 'v')
+  --crictl <version>              Also sync crictl tarball, e.g. v1.38.0
+  --runc <version>                Also sync runc binary, e.g. v1.6.1
+  --cni <version>                 Also sync CNI plugins tarball, e.g. v1.10.0
   --container-cli <docker|nerdctl|podman>
                                   Container CLI used to pull/tag/save images (default: auto-detect)
   --workdir <dir>                 Staging directory (default: temporary mktemp dir)
@@ -99,6 +102,8 @@ while [[ $# -gt 0 ]]; do
     --source-image-repo)  SOURCE_IMAGE_REPO="${2%/}"; shift 2 ;;
     --target-image-repo)  TARGET_IMAGE_REPO="${2%/}"; shift 2 ;;
     --pause-version)      PAUSE_VERSION="$2"; shift 2 ;;
+    --with-recommended-deps) WITH_RECOMMENDED_DEPS=true; shift ;;
+    --containerd-static)  CONTAINERD_STATIC=true; shift ;;
     --etcd)               ETCD_VERSION="$2"; shift 2 ;;
     --containerd)         CONTAINERD_VERSION="${2#v}"; shift 2 ;;
     --crictl)             CRICTL_VERSION="$2"; shift 2 ;;
@@ -144,7 +149,7 @@ resolve_k8s_defaults() {
     SOURCE_IMAGE_REPO="registry.k8s.io"
   fi
 
-  # Must stay aligned with ansible/variables.yml pause_version
+  # Must stay aligned with ansible/variables.yml pause_version and upstream kubeadm constants.go
   if [[ -z "$PAUSE_VERSION" ]]; then
     if (( minor <= 21 )); then
       PAUSE_VERSION="3.2"
@@ -154,13 +159,42 @@ resolve_k8s_defaults() {
       PAUSE_VERSION="3.6"
     elif (( minor == 24 )); then
       PAUSE_VERSION="3.7"
-    elif (( minor <= 25 )); then
+    elif (( minor == 25 )); then
       PAUSE_VERSION="3.8"
     elif (( minor <= 30 )); then
       PAUSE_VERSION="3.9"
-    else
+    elif (( minor <= 33 )); then
       PAUSE_VERSION="3.10"
+    elif (( minor <= 35 )); then
+      PAUSE_VERSION="3.10.1"
+    else
+      PAUSE_VERSION="3.10.2"
     fi
+  fi
+
+  if [[ "$WITH_RECOMMENDED_DEPS" == "true" ]]; then
+    local rec_etcd="" rec_ctrd="" rec_crictl="" rec_runc="" rec_cni=""
+    case "$minor" in
+      21|22) rec_etcd="v3.4.14"; rec_ctrd="1.6.0";  rec_crictl="v1.28.0"; rec_runc="v1.1.12"; rec_cni="v1.3.0" ;;
+      23|24) rec_etcd="v3.5.6";  rec_ctrd="1.6.28"; rec_crictl="v1.28.0"; rec_runc="v1.1.12"; rec_cni="v1.3.0" ;;
+      25|26) rec_etcd="v3.5.9";  rec_ctrd="1.6.28"; rec_crictl="v1.28.0"; rec_runc="v1.1.12"; rec_cni="v1.3.0" ;;
+      27|28) rec_etcd="v3.5.12"; rec_ctrd="1.7.13"; rec_crictl="v1.28.0"; rec_runc="v1.1.12"; rec_cni="v1.3.0" ;;
+      29)    rec_etcd="v3.5.16"; rec_ctrd="1.7.36"; rec_crictl="v1.29.0"; rec_runc="v1.1.15"; rec_cni="v1.4.0" ;;
+      30)    rec_etcd="v3.5.16"; rec_ctrd="1.7.36"; rec_crictl="v1.30.1"; rec_runc="v1.1.15"; rec_cni="v1.4.1" ;;
+      31)    rec_etcd="v3.5.24"; rec_ctrd="1.7.36"; rec_crictl="v1.31.1"; rec_runc="v1.2.6";  rec_cni="v1.5.1" ;;
+      32)    rec_etcd="v3.5.24"; rec_ctrd="2.0.14"; rec_crictl="v1.32.0"; rec_runc="v1.2.6";  rec_cni="v1.6.2" ;;
+      33)    rec_etcd="v3.5.37"; rec_ctrd="2.0.14"; rec_crictl="v1.33.0"; rec_runc="v1.3.7";  rec_cni="v1.7.1" ;;
+      34)    rec_etcd="v3.6.5";  rec_ctrd="2.0.14"; rec_crictl="v1.34.0"; rec_runc="v1.3.7";  rec_cni="v1.8.0" ;;
+      35)    rec_etcd="v3.6.6";  rec_ctrd="2.3.8";  rec_crictl="v1.35.0"; rec_runc="v1.4.5";  rec_cni="v1.9.0" ;;
+      36)    rec_etcd="v3.6.8";  rec_ctrd="2.3.8";  rec_crictl="v1.36.0"; rec_runc="v1.4.5";  rec_cni="v1.9.1" ;;
+      37)    rec_etcd="v3.7.0";  rec_ctrd="2.3.8";  rec_crictl="v1.37.0"; rec_runc="v1.5.4";  rec_cni="v1.9.1" ;;
+      *)     rec_etcd="v3.7.3";  rec_ctrd="2.4.3";  rec_crictl="v1.38.0"; rec_runc="v1.6.1";  rec_cni="v1.10.0" ;;
+    esac
+    [[ -n "$ETCD_VERSION" ]]       || ETCD_VERSION="$rec_etcd"
+    [[ -n "$CONTAINERD_VERSION" ]] || CONTAINERD_VERSION="$rec_ctrd"
+    [[ -n "$CRICTL_VERSION" ]]     || CRICTL_VERSION="$rec_crictl"
+    [[ -n "$RUNC_VERSION" ]]       || RUNC_VERSION="$rec_runc"
+    [[ -n "$CNI_VERSION" ]]        || CNI_VERSION="$rec_cni"
   fi
 }
 
@@ -337,8 +371,12 @@ sync_optional_components() {
 
   if [[ -n "$CONTAINERD_VERSION" ]]; then
     local v="${CONTAINERD_VERSION#v}"
-    local fname="containerd-${v}-linux-${ARCH}.tar.gz"
-    sync_one_raw_asset "${GITHUB_BASE}/containerd/containerd/releases/download/v${v}/${fname}" "$fname" "containerd/${v}/${ARCH}/${fname}"
+    local target_fname="containerd-${v}-linux-${ARCH}.tar.gz"
+    local dl_fname="${target_fname}"
+    if [[ "$CONTAINERD_STATIC" == "true" ]]; then
+      dl_fname="containerd-static-${v}-linux-${ARCH}.tar.gz"
+    fi
+    sync_one_raw_asset "${GITHUB_BASE}/containerd/containerd/releases/download/v${v}/${dl_fname}" "$target_fname" "containerd/${v}/${ARCH}/${target_fname}"
   fi
 
   if [[ -n "$CRICTL_VERSION" ]]; then

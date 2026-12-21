@@ -22,6 +22,8 @@ import (
 	versionUtil "github.com/KubeOperator/KubeOperator/pkg/util/version"
 	"github.com/KubeOperator/kobe/api"
 	uuid "github.com/satori/go.uuid"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 )
 
@@ -64,6 +66,7 @@ type RollingUpgradeConfig struct {
 	MaxUnavailable     int
 	DrainOptions       clusterUtil.DrainOptions
 	SkipRuntimeUpgrade bool
+	AllowCgroupV1      bool
 	NodeReadyTimeout   time.Duration
 	NodePollInterval   time.Duration
 }
@@ -239,6 +242,14 @@ func (r *RollingRunner) runRollingMaster(
 	}
 	r.logf("[rolling-upgrade] upgrading control-plane node %s (%s) to %s", nodeName, role, targetKubeVer)
 
+	// Snapshot cluster-level customizations that `kubeadm upgrade apply` on first-master
+	// routinely overwrites (kube-proxy custom nodeAffinity such as KubeEdge edge exclusion,
+	// and kube-system/kubelet-config serializeImagePulls: false).
+	var snap firstMasterCustomizations
+	if step.IsFirst && r.KubeClient != nil {
+		snap = snapshotFirstMasterCustomizations(ctx, r.KubeClient, r.logf)
+	}
+
 	vars := buildNodeUpgradeVars(cfg, targetKubeVer, role, upgradeRuntime, 1)
 	k := r.KobeFactory(step.Targets, vars)
 	if err := phases.RunPlaybookAndGetResult(k, constant.PlaybookUpgradeRollingNode, "", r.Writer); err != nil {
@@ -249,6 +260,10 @@ func (r *RollingRunner) runRollingMaster(
 		r.logf("[rolling-upgrade] waiting for master node %s Ready and kubelet %s", nodeName, targetKubeVer)
 		if err := clusterUtil.WaitNodeReadyAndVersion(ctx, r.KubeClient, nodeName, targetKubeVer, nodeTimeout, nodeInterval); err != nil {
 			return fmt.Errorf("master node %s did not become Ready at %s: %w", nodeName, targetKubeVer, err)
+		}
+		if step.IsFirst {
+			ensureFailCgroupV1False := cfg.AllowCgroupV1 && isK8sMinorAtLeast(targetKubeVer, 35)
+			restoreFirstMasterCustomizations(ctx, r.KubeClient, snap, ensureFailCgroupV1False, r.logf)
 		}
 	}
 	return nil
@@ -331,6 +346,7 @@ func buildNodeUpgradeVars(cfg RollingUpgradeConfig, targetKubeVer, role string, 
 		"upgrade_node_role":              role,
 		"upgrade_runtime":                strconv.FormatBool(upgradeRuntime),
 		"upgrade_serial":                 strconv.Itoa(serial),
+		"allow_cgroup_v1":                strconv.FormatBool(cfg.AllowCgroupV1),
 	}
 	if v := cfg.NewVars["docker_version"]; v != "" {
 		vars[facts.DockerVersionFactName] = v
@@ -345,6 +361,129 @@ func buildNodeUpgradeVars(cfg RollingUpgradeConfig, targetKubeVer, role string, 
 		vars[facts.CalicoVersionFactName] = v
 	}
 	return vars
+}
+
+type firstMasterCustomizations struct {
+	kubeProxyAffinity        *corev1.Affinity
+	serializeImagePullsFalse bool
+}
+
+func isK8sMinorAtLeast(ver string, minMinor int) bool {
+	p, ok := versionUtil.Parse(ver)
+	if !ok {
+		return false
+	}
+	return p.Major > 1 || (p.Major == 1 && p.Minor >= minMinor)
+}
+
+func snapshotFirstMasterCustomizations(ctx context.Context, client kubernetes.Interface, logf func(string, ...interface{})) firstMasterCustomizations {
+	var snap firstMasterCustomizations
+	snapCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	if ds, err := client.AppsV1().DaemonSets("kube-system").Get(snapCtx, "kube-proxy", metav1.GetOptions{}); err == nil && ds != nil {
+		if ds.Spec.Template.Spec.Affinity != nil {
+			snap.kubeProxyAffinity = ds.Spec.Template.Spec.Affinity.DeepCopy()
+			logf("[rolling-upgrade] snapshotted custom kube-system/kube-proxy DaemonSet affinity before first-master upgrade")
+		}
+	}
+
+	if cm, err := client.CoreV1().ConfigMaps("kube-system").Get(snapCtx, "kubelet-config", metav1.GetOptions{}); err == nil && cm != nil {
+		if kubeletCfg := cm.Data["kubelet"]; hasYAMLBoolKey(kubeletCfg, "serializeImagePulls", false) {
+			snap.serializeImagePullsFalse = true
+			logf("[rolling-upgrade] snapshotted serializeImagePulls=false from kube-system/kubelet-config ConfigMap")
+		}
+	}
+	return snap
+}
+
+func restoreFirstMasterCustomizations(
+	ctx context.Context,
+	client kubernetes.Interface,
+	snap firstMasterCustomizations,
+	ensureFailCgroupV1False bool,
+	logf func(string, ...interface{}),
+) {
+	restoreCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+
+	if snap.kubeProxyAffinity != nil {
+		ds, err := client.AppsV1().DaemonSets("kube-system").Get(restoreCtx, "kube-proxy", metav1.GetOptions{})
+		if err != nil {
+			logf("[rolling-upgrade] warning: unable to fetch kube-system/kube-proxy to restore affinity: %v", err)
+		} else if ds.Spec.Template.Spec.Affinity == nil {
+			dsCopy := ds.DeepCopy()
+			dsCopy.Spec.Template.Spec.Affinity = snap.kubeProxyAffinity.DeepCopy()
+			if _, err := client.AppsV1().DaemonSets("kube-system").Update(restoreCtx, dsCopy, metav1.UpdateOptions{}); err != nil {
+				logf("[rolling-upgrade] warning: failed to restore kube-system/kube-proxy affinity: %v", err)
+			} else {
+				logf("[rolling-upgrade] restored custom kube-system/kube-proxy DaemonSet affinity after first-master upgrade")
+			}
+		}
+	}
+
+	if snap.serializeImagePullsFalse || ensureFailCgroupV1False {
+		cm, err := client.CoreV1().ConfigMaps("kube-system").Get(restoreCtx, "kubelet-config", metav1.GetOptions{})
+		if err != nil {
+			logf("[rolling-upgrade] warning: unable to fetch kube-system/kubelet-config ConfigMap: %v", err)
+			return
+		}
+		kubeletCfg, ok := cm.Data["kubelet"]
+		if !ok {
+			return
+		}
+		updated := kubeletCfg
+		if snap.serializeImagePullsFalse {
+			updated = upsertYAMLBoolKey(updated, "serializeImagePulls", false)
+		}
+		if ensureFailCgroupV1False {
+			updated = upsertYAMLBoolKey(updated, "failCgroupV1", false)
+		}
+		if updated != kubeletCfg {
+			cmCopy := cm.DeepCopy()
+			if cmCopy.Data == nil {
+				cmCopy.Data = map[string]string{}
+			}
+			cmCopy.Data["kubelet"] = updated
+			if _, err := client.CoreV1().ConfigMaps("kube-system").Update(restoreCtx, cmCopy, metav1.UpdateOptions{}); err != nil {
+				logf("[rolling-upgrade] warning: failed to restore kube-system/kubelet-config customizations: %v", err)
+			} else {
+				logf("[rolling-upgrade] restored kube-system/kubelet-config customizations (serializeImagePulls=%v, failCgroupV1=%v)", !snap.serializeImagePullsFalse, !ensureFailCgroupV1False)
+			}
+		}
+	}
+}
+
+func hasYAMLBoolKey(doc, key string, val bool) bool {
+	want := fmt.Sprintf("%s: %t", key, val)
+	for _, line := range strings.Split(doc, "\n") {
+		if strings.TrimSpace(line) == want {
+			return true
+		}
+	}
+	return false
+}
+
+func upsertYAMLBoolKey(doc, key string, val bool) string {
+	targetLine := fmt.Sprintf("%s: %t", key, val)
+	lines := strings.Split(doc, "\n")
+	prefix := key + ":"
+	replaced := false
+	for i, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), prefix) {
+			indentLen := len(line) - len(strings.TrimLeft(line, " \t"))
+			lines[i] = line[:indentLen] + targetLine
+			replaced = true
+		}
+	}
+	if replaced {
+		return strings.Join(lines, "\n")
+	}
+	trimmed := strings.TrimRight(doc, "\n")
+	if trimmed == "" {
+		return targetLine + "\n"
+	}
+	return trimmed + "\n" + targetLine + "\n"
 }
 
 func isRuntimeUpgradeNeeded(runtimeType string, oldVars, newVars map[string]string) bool {

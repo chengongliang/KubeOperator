@@ -260,7 +260,7 @@ func (c clusterStorageProvisionerService) dodelete(cluster *model.Cluster, task 
 }
 
 func (c clusterStorageProvisionerService) errHandlerProvisioner(provisioner model.ClusterStorageProvisioner, status string, err error) {
-	logger.Log.Errorf(err.Error())
+	logger.Log.Errorf("%s", err.Error())
 	provisioner.Status = status
 	provisioner.Message = err.Error()
 	_ = db.DB.Save(&provisioner)

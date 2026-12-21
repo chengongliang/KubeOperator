@@ -127,7 +127,7 @@ func (r regionService) Delete(name string) error {
 		return err
 	}
 	if len(zones) > 0 {
-		return fmt.Errorf(DeleteRegionError)
+		return fmt.Errorf("%s", DeleteRegionError)
 	}
 	if err := db.DB.Delete(&region).Error; err != nil {
 		return err

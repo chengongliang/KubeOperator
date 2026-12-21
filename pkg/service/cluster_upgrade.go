@@ -65,11 +65,18 @@ func (c *clusterUpgradeService) Upgrade(upgrade dto.ClusterUpgrade) error {
 	if targetVersion == "" {
 		return errors.New("UPGRADE_VERSION_REQUIRED")
 	}
-	// Always validate version skew & Docker>=1.24 compatibility before mutating state.
+	// Always validate version skew, runtime, and etcd upgrade path before mutating state.
 	checkItems, _ := ValidateUpgradeVersionAndRuntime(cluster.Version, targetVersion, cluster.SpecRuntime.RuntimeType)
 	for _, item := range checkItems {
 		if item.Level == dto.PreflightLevelError {
 			return fmt.Errorf("upgrade preflight failed [%s]: %s", item.Name, item.Message)
+		}
+	}
+	if oldM, err1 := adm.GetManiFestBy(cluster.Version); err1 == nil {
+		if newM, err2 := adm.GetManiFestBy(targetVersion); err2 == nil {
+			if etcdItem := ValidateEtcdUpgradePath(oldM.GetVars()["etcd_version"], newM.GetVars()["etcd_version"]); etcdItem != nil && etcdItem.Level == dto.PreflightLevelError {
+				return fmt.Errorf("upgrade preflight failed [%s]: %s", etcdItem.Name, etcdItem.Message)
+			}
 		}
 	}
 
@@ -172,6 +179,7 @@ func (c *clusterUpgradeService) doRollingUpgrade(cluster *model.Cluster, req dto
 		MaxUnavailable:     req.NormalizedMaxUnavailable(),
 		DrainOptions:       adm.BuildDrainOptionsFromUpgrade(req),
 		SkipRuntimeUpgrade: req.SkipRuntimeUpgrade,
+		AllowCgroupV1:      req.AllowCgroupV1,
 	}
 
 	cluster.TaskLog.Phase = constant.TaskLogStatusRunning

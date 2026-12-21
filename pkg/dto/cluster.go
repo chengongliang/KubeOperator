@@ -129,6 +129,7 @@ type ClusterUpgrade struct {
 	DeleteEmptyDirData  *bool  `json:"deleteEmptyDirData"`  // default true
 	ForceDrain          bool   `json:"forceDrain"`          // default false
 	SkipRuntimeUpgrade  bool   `json:"skipRuntimeUpgrade"`  // default false
+	AllowCgroupV1       bool   `json:"allowCgroupV1"`       // explicit opt-in for K8s >= 1.35 on cgroup v1 nodes
 }
 
 func (u *ClusterUpgrade) NormalizedStrategy() string {
@@ -172,13 +173,27 @@ type ClusterUpgradePreflightItem struct {
 	Message string `json:"message"`
 }
 
+type UpgradeRoadmapStep struct {
+	Version           string   `json:"version"`
+	IsActive          bool     `json:"isActive"`
+	IsCurrent         bool     `json:"isCurrent"`
+	IsNext            bool     `json:"isNext"`
+	EtcdVersion       string   `json:"etcdVersion,omitempty"`
+	ContainerdVersion string   `json:"containerdVersion,omitempty"`
+	CoreDNSVersion    string   `json:"corednsVersion,omitempty"`
+	Milestones        []string `json:"milestones,omitempty"`
+}
+
 type ClusterUpgradePreflightResult struct {
 	ClusterName        string                        `json:"clusterName"`
 	CurrentVersion     string                        `json:"currentVersion"`
 	TargetVersion      string                        `json:"targetVersion"`
 	RuntimeType        string                        `json:"runtimeType"`
 	NeedRuntimeMigrate bool                          `json:"needRuntimeMigrate"`
+	NeedCgroupV2       bool                          `json:"needCgroupV2"`
 	CanUpgrade         bool                          `json:"canUpgrade"`
+	LatestVersion      string                        `json:"latestVersion,omitempty"`
+	UpgradeRoadmap     []UpgradeRoadmapStep          `json:"upgradeRoadmap,omitempty"`
 	Items              []ClusterUpgradePreflightItem `json:"items"`
 }
 

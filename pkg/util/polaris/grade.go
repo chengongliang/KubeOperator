@@ -181,7 +181,7 @@ func RunGrade(c *Config) (*dto.ClusterGrade, error) {
 	}
 
 	config := NewPolarisConfig()
-	auditData, err := validator.RunAudit(config, k)
+	auditData, err := validator.RunAudit(context.Background(), config, k)
 	if err != nil {
 		return nil, err
 	}

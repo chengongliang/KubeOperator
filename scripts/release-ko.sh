@@ -32,6 +32,7 @@ ARCH="${ARCH:-amd64}"
 GOPROXY_VAL="${GOPROXY_VAL:-https://goproxy.cn,direct}"
 NPM_REGISTRY="${NPM_REGISTRY:-https://registry.npmmirror.com}"
 LEGACY_ASSETS_IMAGE="${LEGACY_ASSETS_IMAGE:-registry.cn-qingdao.aliyuncs.com/kubeoperator/server:v3.16.4-amd64}"
+PRESERVE_ROLE_PATHS="${PRESERVE_ROLE_PATHS:-}"
 ROLLBACK_BACKUP_ID=""
 DRY_RUN=false
 
@@ -61,8 +62,9 @@ Options:
   --user <user>             SSH user (default: root)
   --tag <tag>               Release tag without arch suffix (default: v3.16.4-rolling.1)
   --arch <arch>             Target arch (default: amd64)
-  --image-prefix <prefix>   Image repo prefix (default: kubeoperator-local)
-  --backup-id <id>          Backup directory timestamp under /opt/kubeoperator_release_backup (for rollback)
+  --image-prefix <prefix>        Image repo prefix (default: kubeoperator-local)
+  --preserve-role-path <path>    Relative path under roles/ to preserve on remote during sync-playbooks (repeatable)
+  --backup-id <id>               Backup directory timestamp under /opt/kubeoperator_release_backup (for rollback)
   --dry-run                 Print commands without executing mutating actions
   -h, --help                Show this help
 EOF
@@ -82,6 +84,14 @@ while [[ $# -gt 0 ]]; do
     --tag)           RELEASE_TAG="$2"; shift 2 ;;
     --arch)          ARCH="$2"; shift 2 ;;
     --image-prefix)  IMAGE_PREFIX="$2"; shift 2 ;;
+    --preserve-role-path)
+      if [[ -n "$PRESERVE_ROLE_PATHS" ]]; then
+        PRESERVE_ROLE_PATHS="${PRESERVE_ROLE_PATHS},$2"
+      else
+        PRESERVE_ROLE_PATHS="$2"
+      fi
+      shift 2
+      ;;
     --backup-id)     ROLLBACK_BACKUP_ID="$2"; shift 2 ;;
     --dry-run)       DRY_RUN=true; shift ;;
     -h|--help)       usage; exit 0 ;;
@@ -139,6 +149,7 @@ cmd_build() {
     test -x /usr/local/bin/kubectl
     test -x /usr/local/bin/velero
     test -f /usr/local/lib/ko/migration/140_add_manifests_121_to_128.up.sql
+    test -f /usr/local/lib/ko/migration/141_add_manifests_129_to_138.up.sql
     test -f /checks/deploymentMissingReplicas.yaml
     kubectl version --client
   '
@@ -202,9 +213,18 @@ cmd_sync_playbooks() {
     rsync_flags+=(-n)
   fi
 
+  local role_rsync_flags=("${rsync_flags[@]}" --delete)
+  if [[ -n "$PRESERVE_ROLE_PATHS" ]]; then
+    IFS=',' read -ra _preserve_list <<< "$PRESERVE_ROLE_PATHS"
+    for p in "${_preserve_list[@]}"; do
+      p="${p#/}"
+      [[ -n "$p" ]] && role_rsync_flags+=(--exclude="/${p}")
+    done
+  fi
+
   log "Syncing playbooks (*.yml) and roles/ -> ${SSH_TARGET}:${remote_ko}/ (preserving cluster kubeconfig dirs)"
   rsync "${rsync_flags[@]}" "${ANSIBLE_REPO}"/*.yml "${SSH_TARGET}:${remote_ko}/"
-  rsync "${rsync_flags[@]}" --delete "${ANSIBLE_REPO}/roles/" "${SSH_TARGET}:${remote_ko}/roles/"
+  rsync "${role_rsync_flags[@]}" "${ANSIBLE_REPO}/roles/" "${SSH_TARGET}:${remote_ko}/roles/"
 
   if [[ "$DRY_RUN" == "true" ]]; then
     return 0
@@ -287,7 +307,7 @@ cmd_verify() {
   require_target_host
   log "Running post-deploy smoke verification against ${SSH_TARGET}"
   if [[ "$DRY_RUN" == "true" ]]; then
-    log "[DRY-RUN] Verify /api/v1/health, /ui/, /proxy/ 401 auth guard, schema_migrations==140, and manifests"
+    log "[DRY-RUN] Verify /api/v1/health, /ui/, /proxy/ 401 auth guard, schema_migrations>=141, and manifests"
     return 0
   fi
 
@@ -306,7 +326,7 @@ proxy_code=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1/proxy/kuber
 echo "Unauth GET /proxy/kubernetes/... -> HTTP $proxy_code"
 test "$proxy_code" = "401"
 
-echo "=== 4. DB migration version & K8s 1.21-1.28 manifests ==="
+echo "=== 4. DB migration version & K8s 1.21-1.38 manifests ==="
 docker exec kubeoperator_mysql sh -c 'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" ko -e "SELECT version, dirty FROM schema_migrations; SELECT name, is_active FROM ko_cluster_manifest WHERE name >= '\''v1.21'\'' ORDER BY name;"'
 
 echo "=== 5. Verify rolling upgrade playbooks present in kobe ==="

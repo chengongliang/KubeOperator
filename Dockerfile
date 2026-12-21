@@ -2,7 +2,7 @@ ARG LEGACY_ASSETS_IMAGE=registry.cn-qingdao.aliyuncs.com/kubeoperator/server:v3.
 
 FROM ${LEGACY_ASSETS_IMAGE} AS legacy-assets
 
-FROM golang:1.22 AS stage-build
+FROM golang:1.26 AS stage-build
 LABEL stage=stage-build
 WORKDIR /build/ko
 ARG GOPROXY=https://goproxy.cn,direct
@@ -20,13 +20,13 @@ RUN go mod download
 
 COPY . .
 RUN make build_server_linux GOARCH=$GOARCH && \
-    cp -r "$(go list -m -f '{{.Dir}}' github.com/fairwindsops/polaris)/checks" /build/ko/dist/checks
+    cp -r "$(go list -m -f '{{.Dir}}' github.com/fairwindsops/polaris)/pkg/config/checks" /build/ko/dist/checks
 
 RUN if [ "$XPACK" = "yes" ] ; then cd xpack && sed -i 's/ ..\/KubeOperator/ \..\/..\/ko/g' go.mod && make build_linux GOARCH=$GOARCH && cp -r dist/* ../dist/ ; fi
 
 FROM ubuntu:20.04
 ARG GOARCH=amd64
-ARG KUBECTL_VERSION=v1.28.15
+ARG KUBECTL_VERSION=v1.38.0
 ARG KUBECTL_BASE_URL=https://dl.k8s.io/release
 
 RUN DEBIAN_FRONTEND=noninteractive apt-get update && \

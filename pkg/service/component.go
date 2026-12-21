@@ -287,7 +287,7 @@ func (c componentService) dodelete(cluster *model.Cluster, task model.TaskLogDet
 }
 
 func (c componentService) errHandlerComponent(component model.ClusterSpecComponent, status string, err error) {
-	logger.Log.Errorf(err.Error())
+	logger.Log.Errorf("%s", err.Error())
 	component.Status = status
 	component.Message = err.Error()
 	_ = db.DB.Save(&component)

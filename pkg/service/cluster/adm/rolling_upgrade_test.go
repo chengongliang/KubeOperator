@@ -16,6 +16,7 @@ import (
 	clusterUtil "github.com/KubeOperator/KubeOperator/pkg/util/cluster"
 	"github.com/KubeOperator/KubeOperator/pkg/util/kobe"
 	"github.com/KubeOperator/kobe/api"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -485,5 +486,112 @@ func TestExtractClusterRoles(t *testing.T) {
 	}
 	if !reflect.DeepEqual(workers, []string{"w1"}) {
 		t.Fatalf("unexpected workers (should exclude dual-role m1 and failed w2): %v", workers)
+	}
+}
+
+func TestRollingRunner_PreservesFirstMasterCustomizationsAndAllowCgroupV1(t *testing.T) {
+	ctx := context.Background()
+	edgeExclusion := &corev1.Affinity{
+		NodeAffinity: &corev1.NodeAffinity{
+			RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+				NodeSelectorTerms: []corev1.NodeSelectorTerm{{
+					MatchExpressions: []corev1.NodeSelectorRequirement{{
+						Key:      "node-role.kubernetes.io/edge",
+						Operator: corev1.NodeSelectorOpDoesNotExist,
+					}},
+				}},
+			},
+		},
+	}
+	client := fake.NewSimpleClientset(
+		seedNode("m1", "v1.34.13", "containerd://2.0.14", false),
+		&appsv1.DaemonSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "kube-proxy", Namespace: "kube-system"},
+			Spec: appsv1.DaemonSetSpec{
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{Affinity: edgeExclusion.DeepCopy()},
+				},
+			},
+		},
+		&corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: "kubelet-config", Namespace: "kube-system"},
+			Data: map[string]string{
+				"kubelet": "apiVersion: kubelet.config.k8s.io/v1beta1\nkind: KubeletConfiguration\nserializeImagePulls: false\n",
+			},
+		},
+	)
+
+	var seenAllowCgroupV1 string
+	runner := &RollingRunner{
+		KubeClient: client,
+		Writer:     &bytes.Buffer{},
+		BackupRunner: func(k kobe.Interface, writer io.Writer) error {
+			return nil
+		},
+		KobeFactory: func(targets []string, extraVars map[string]string) kobe.Interface {
+			return &recordingKobe{
+				targets:   targets,
+				extraVars: extraVars,
+				onRun: func(call recordedCall) error {
+					if call.Playbook == constant.PlaybookUpgradeRollingNode && call.ExtraVars["upgrade_node_role"] == "first-master" {
+						seenAllowCgroupV1 = call.ExtraVars["allow_cgroup_v1"]
+						// Simulate kubeadm upgrade apply wiping kube-proxy affinity and kubelet-config overrides
+						ds, _ := client.AppsV1().DaemonSets("kube-system").Get(ctx, "kube-proxy", metav1.GetOptions{})
+						ds.Spec.Template.Spec.Affinity = nil
+						_, _ = client.AppsV1().DaemonSets("kube-system").Update(ctx, ds, metav1.UpdateOptions{})
+
+						cm, _ := client.CoreV1().ConfigMaps("kube-system").Get(ctx, "kubelet-config", metav1.GetOptions{})
+						cm.Data["kubelet"] = "apiVersion: kubelet.config.k8s.io/v1beta1\nkind: KubeletConfiguration\nserializeImagePulls: true\n"
+						_, _ = client.CoreV1().ConfigMaps("kube-system").Update(ctx, cm, metav1.UpdateOptions{})
+
+						// Simulate kubelet upgrading to v1.35.12
+						n, _ := client.CoreV1().Nodes().Get(ctx, "m1", metav1.GetOptions{})
+						n.Status.NodeInfo.KubeletVersion = "v1.35.12"
+						_, _ = client.CoreV1().Nodes().Update(ctx, n, metav1.UpdateOptions{})
+					}
+					return nil
+				},
+			}
+		},
+	}
+
+	cfg := RollingUpgradeConfig{
+		ClusterName:      "prod",
+		CurrentVersion:   "v1.34.13-ko1",
+		TargetVersion:    "v1.35.12-ko1",
+		RuntimeType:      "containerd",
+		OldVars:          map[string]string{"etcd_version": "v3.6.5", "containerd_version": "2.0.14"},
+		NewVars:          map[string]string{"etcd_version": "v3.6.5", "containerd_version": "2.3.8"},
+		Masters:          []string{"m1"},
+		AllowCgroupV1:    true,
+		NodeReadyTimeout: 2 * time.Second,
+		NodePollInterval: 5 * time.Millisecond,
+	}
+
+	if _, err := runner.ExecuteUpgrade(ctx, cfg, nil); err != nil {
+		t.Fatalf("ExecuteUpgrade failed: %v", err)
+	}
+	if seenAllowCgroupV1 != "true" {
+		t.Fatalf("expected allow_cgroup_v1=true passed to playbook, got %q", seenAllowCgroupV1)
+	}
+
+	ds, err := client.AppsV1().DaemonSets("kube-system").Get(ctx, "kube-proxy", metav1.GetOptions{})
+	if err != nil || ds.Spec.Template.Spec.Affinity == nil {
+		t.Fatalf("expected kube-proxy custom affinity to be restored after first-master upgrade, got %+v (err=%v)", ds, err)
+	}
+	if !reflect.DeepEqual(ds.Spec.Template.Spec.Affinity, edgeExclusion) {
+		t.Fatalf("restored kube-proxy affinity mismatch:\n got: %+v\nwant: %+v", ds.Spec.Template.Spec.Affinity, edgeExclusion)
+	}
+
+	cm, err := client.CoreV1().ConfigMaps("kube-system").Get(ctx, "kubelet-config", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get kubelet-config failed: %v", err)
+	}
+	kubeletData := cm.Data["kubelet"]
+	if !strings.Contains(kubeletData, "serializeImagePulls: false") {
+		t.Fatalf("expected serializeImagePulls: false restored in kubelet-config, got:\n%s", kubeletData)
+	}
+	if !strings.Contains(kubeletData, "failCgroupV1: false") {
+		t.Fatalf("expected failCgroupV1: false persisted in kubelet-config for K8s >= 1.35 allowCgroupV1, got:\n%s", kubeletData)
 	}
 }

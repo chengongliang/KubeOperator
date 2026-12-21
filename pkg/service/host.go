@@ -546,7 +546,7 @@ func (h *hostService) GetHostMem(host *model.Host) error {
 		return err
 	}
 	if len(strings.Trim(stderr, "\n")) != 0 {
-		return fmt.Errorf(stderr)
+		return fmt.Errorf("%s", stderr)
 	}
 	if len(strings.Trim(result, "\n")) == 0 {
 		result, stderr, _, err = client.Exec("sudo dmidecode -t 17 | grep \"Size.*GB\" | awk '{s+=$2} END {print s}'")
@@ -554,7 +554,7 @@ func (h *hostService) GetHostMem(host *model.Host) error {
 			return err
 		}
 		if len(strings.Trim(stderr, "\n")) != 0 {
-			return fmt.Errorf(stderr)
+			return fmt.Errorf("%s", stderr)
 		}
 		if len(strings.Trim(result, "\n")) == 0 {
 			host.Memory = 0
