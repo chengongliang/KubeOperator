@@ -385,36 +385,56 @@ func (c Cluster) GetKobeVars() map[string]string {
 }
 
 func (c Cluster) ParseInventory() *api.Inventory {
+	return c.parseInventory(true)
+}
+
+// ParseInventoryWithoutProbe builds the Ansible inventory directly from DB host
+// records without executing synchronous `ansible -m setup` SSH probes.
+func (c Cluster) ParseInventoryWithoutProbe() *api.Inventory {
+	return c.parseInventory(false)
+}
+
+func (c Cluster) parseInventory(allowProbe bool) *api.Inventory {
 	var masters []string
 	var workers []string
 	var chrony []string
 	var hosts []*api.Host
 	var lbhosts []string
 
+	buildHost := func(node ClusterNode, lbRole string) *api.Host {
+		if allowProbe {
+			return node.ToKobeHost(c.NodeNameRule, lbRole)
+		}
+		return node.ToKobeHostWithoutProbe(c.NodeNameRule, lbRole)
+	}
+
 	i := 0
 	for _, node := range c.Nodes {
+		isActive := node.Status == "" || node.Status == constant.StatusRunning
 		switch node.Role {
 		case constant.NodeRoleNameMaster:
-			if node.Status == "" || node.Status == constant.StatusRunning {
+			if isActive {
 				masters = append(masters, node.Name)
 			}
 		case constant.NodeRoleNameWorker:
-			if node.Status == "" || node.Status == constant.StatusRunning {
+			if isActive {
 				workers = append(workers, node.Name)
 			}
 		}
 		if c.SpecConf.LbMode == "external" {
-			if node.Role == constant.NodeRoleNameMaster {
+			if node.Role == constant.NodeRoleNameMaster && isActive {
 				lbhosts = append(lbhosts, node.Name)
-			}
-			if i == 0 {
-				hosts = append(hosts, node.ToKobeHost(c.NodeNameRule, "master"))
-				i = 1
+				if i == 0 {
+					hosts = append(hosts, buildHost(node, "master"))
+					i = 1
+				} else {
+					hosts = append(hosts, buildHost(node, "backup"))
+				}
 			} else {
-				hosts = append(hosts, node.ToKobeHost(c.NodeNameRule, "backup"))
+				hosts = append(hosts, buildHost(node, "backup"))
 			}
 		} else {
-			hosts = append(hosts, node.ToKobeHost(c.NodeNameRule, "internal"))
+			hosts = append(hosts, buildHost(node, "internal"))
 		}
 	}
 	if len(masters) > 0 {

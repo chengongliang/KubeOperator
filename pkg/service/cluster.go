@@ -383,7 +383,7 @@ func (c *clusterService) uninstallCluster(cluster *model.Cluster, force bool) {
 		defer writer.Close()
 	}
 
-	inventory := cluster.ParseInventory()
+	inventory := cluster.ParseInventoryWithoutProbe()
 	k := kobe.NewAnsible(&kobe.Config{
 		Inventory: inventory,
 	})

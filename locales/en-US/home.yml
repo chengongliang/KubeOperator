@@ -9,6 +9,12 @@ CLUSTER_IS_NOT_RUNNING: "The cluster is not running"
 CLUSTER_IS_NOT_LOCAL: "Import cluster cannot be upgraded"
 CLUSTER_NO_FLEX: "Can't find flex ip"
 NO_MASTER_AVAILABLE: "Failed to find available master node"
+NODE_NOT_FOUND: "Specified cluster node not found"
+NODE_ALREADY_RUNNING_TASK: "A node task is already running, please try again later"
+MASTER_NODE_CAN_NOT_DELETE: "Live master node cannot be deleted"
+LAST_MASTER_CAN_NOT_DELETE: "At least one master node must remain in the cluster"
+EXTERNAL_NODE_STILL_IN_CLUSTER: "External imported clusters cannot delete nodes that still exist in Kubernetes"
+CLUSTER_API_UNAVAILABLE: "Unable to reach Kubernetes cluster API; check cluster health or use force delete"
 
 
 #credential

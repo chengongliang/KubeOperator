@@ -8,6 +8,12 @@ CLUSTER_IS_NOT_RUNNING: "集群不在运行中！"
 CLUSTER_IS_NOT_LOCAL: "导入集群无法升级"
 CLUSTER_NO_FLEX: "未能找到弹性 ip"
 NO_MASTER_AVAILABLE: "未能找到可用的 master 节点"
+NODE_NOT_FOUND: "未找到指定的集群节点"
+NODE_ALREADY_RUNNING_TASK: "存在正在执行中的节点任务，请稍候重试"
+MASTER_NODE_CAN_NOT_DELETE: "主节点仍在集群中运行，禁止删除"
+LAST_MASTER_CAN_NOT_DELETE: "至少需要保留一个主节点，禁止删除"
+EXTERNAL_NODE_STILL_IN_CLUSTER: "导入的外部集群不支持删除仍在集群中的节点"
+CLUSTER_API_UNAVAILABLE: "无法连接 Kubernetes 集群 API，请检查集群状态或使用强制删除"
 
 
 #credential

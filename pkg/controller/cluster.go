@@ -426,6 +426,27 @@ func (c ClusterController) PostNodeBatchBy(clusterName string) error {
 	return nil
 }
 
+// Sync Cluster Nodes (Clean up nodes manually deleted from Kubernetes)
+// @Tags clusters
+// @Summary Sync cluster nodes and clean up nodes missing from Kubernetes
+// @Description Remove stale node records from KubeOperator when nodes were manually deleted via CLI
+// @Accept  json
+// @Produce  json
+// @Success 200 {object} dto.NodeSyncResult
+// @Security ApiKeyAuth
+// @Router /clusters/node/sync/{clusterName} [post]
+func (c ClusterController) PostNodeSyncBy(clusterName string) (*dto.NodeSyncResult, error) {
+	res, err := c.ClusterNodeService.SyncMissing(clusterName)
+	if err != nil {
+		return nil, err
+	}
+	if res != nil && len(res.RemovedNodes) > 0 {
+		operator := c.Ctx.Values().GetString("operator")
+		go kolog.Save(operator, constant.DELETE_CLUSTER_NODE, clusterName)
+	}
+	return res, nil
+}
+
 func (c ClusterController) GetWebkubectlBy(clusterName string) (*dto.WebkubectlToken, error) {
 	tk, err := c.ClusterService.GetWebkubectlToken(clusterName)
 	if err != nil {

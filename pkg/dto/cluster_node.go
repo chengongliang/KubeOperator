@@ -7,8 +7,9 @@ import (
 
 type Node struct {
 	model.ClusterNode
-	Info v1.Node `json:"info"`
-	Ip   string  `json:"ip"`
+	Info         v1.Node `json:"info"`
+	Ip           string  `json:"ip"`
+	MissingInK8s bool    `json:"missingInK8s"`
 }
 
 type NodeBatch struct {
@@ -21,6 +22,12 @@ type NodeBatch struct {
 }
 
 type NodePage struct {
-	Items []Node `json:"items"`
-	Total int    `json:"total"`
+	Items        []Node   `json:"items"`
+	Total        int      `json:"total"`
+	MissingNodes []string `json:"missingNodes"`
+}
+
+type NodeSyncResult struct {
+	RemovedNodes []string `json:"removedNodes"`
+	SkippedNodes []string `json:"skippedNodes"`
 }

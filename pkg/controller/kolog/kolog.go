@@ -1,12 +1,16 @@
 package kolog
 
 import (
+	"github.com/KubeOperator/KubeOperator/pkg/db"
 	"github.com/KubeOperator/KubeOperator/pkg/dto"
 	"github.com/KubeOperator/KubeOperator/pkg/logger"
 	"github.com/KubeOperator/KubeOperator/pkg/service"
 )
 
 func Save(name, operation, operationInfo string) {
+	if db.DB == nil {
+		return
+	}
 	lS := service.NewSystemLogService()
 	logInfo := dto.SystemLogCreate{
 		Name:          name,

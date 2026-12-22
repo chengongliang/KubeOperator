@@ -45,6 +45,9 @@ func (n *ClusterNode) BeforeCreate() (err error) {
 func (n ClusterNode) GetRegistry(arch string) (*Registry, error) {
 	var systemRegistry SystemRegistry
 	var registry Registry
+	if db.DB == nil {
+		return &registry, nil
+	}
 	err := db.DB.Where("architecture = ?", arch).First(&systemRegistry).Error
 	if err != nil {
 		return &registry, err
@@ -63,15 +66,49 @@ func (n ClusterNode) GetRegistry(arch string) (*Registry, error) {
 	return &registry, nil
 }
 
-func (n ClusterNode) ToKobeHost(nodeNameRule string, role string) *api.Host {
-	if err := n.Host.GetHostConfig(); err != nil {
-		logger.Log.Errorf("get host config err, err: %s", err.Error())
+func shouldProbeHostConfig(n ClusterNode) bool {
+	if n.Host.ID == "" || n.Host.Ip == "" {
+		return false
 	}
-	if err := db.DB.Model(&Host{}).Where("id = ?", n.Host.ID).Updates(map[string]interface{}{
-		"architecture": n.Host.Architecture,
-		"os":           n.Host.Os,
-		"os_version":   n.Host.OsVersion}).Error; err != nil {
-		logger.Log.Errorf("get host config err, err: %s", err.Error())
+	switch n.Status {
+	case constant.StatusLost, constant.StatusFailed, constant.StatusTerminating:
+		return false
+	}
+	if n.Host.Architecture != "" && n.Host.Os != "" && n.Host.OsVersion != "" {
+		return false
+	}
+	return true
+}
+
+func (n ClusterNode) ToKobeHost(nodeNameRule string, role string) *api.Host {
+	return n.toKobeHost(nodeNameRule, role, shouldProbeHostConfig(n))
+}
+
+func (n ClusterNode) ToKobeHostWithoutProbe(nodeNameRule string, role string) *api.Host {
+	return n.toKobeHost(nodeNameRule, role, false)
+}
+
+func (n ClusterNode) toKobeHost(nodeNameRule string, role string, probeHostConfig bool) *api.Host {
+	if probeHostConfig {
+		if err := n.Host.GetHostConfig(); err != nil {
+			logger.Log.Errorf("get host config err, err: %s", err.Error())
+		}
+		if db.DB != nil && n.Host.ID != "" && (n.Host.Architecture != "" || n.Host.Os != "" || n.Host.OsVersion != "") {
+			if err := db.DB.Model(&Host{}).Where("id = ?", n.Host.ID).Updates(map[string]interface{}{
+				"architecture": n.Host.Architecture,
+				"os":           n.Host.Os,
+				"os_version":   n.Host.OsVersion}).Error; err != nil {
+				logger.Log.Errorf("get host config err, err: %s", err.Error())
+			}
+		}
+	} else {
+		password, privateKey, err := n.Host.GetHostPasswordAndPrivateKey()
+		if err != nil {
+			logger.Log.Errorf("decrypt host %s credential err: %s", n.Host.Ip, err.Error())
+		} else {
+			n.Host.Credential.Password = password
+			n.Host.Credential.PrivateKey = string(privateKey)
+		}
 	}
 
 	r, _ := n.GetRegistry(n.Host.Architecture)

@@ -242,11 +242,25 @@ func checkKubernetesNodeStatus(c model.Cluster, client *kubernetes.Clientset) ([
 		result.Level = StatusError
 		return nil, result
 	}
-	if len(nodes) != len(kubeNodes.Items) {
-		logger.Log.Errorf("The number of system nodes: %d does not match the number of k8s nodes: %d", len(nodes), len(kubeNodes.Items))
-		result.Msg = fmt.Sprintf("The number of system nodes: %d does not match the number of k8s nodes: %d", len(nodes), len(kubeNodes.Items))
+	kubeNodeNames := make(map[string]struct{}, len(kubeNodes.Items))
+	for _, kn := range kubeNodes.Items {
+		kubeNodeNames[kn.ObjectMeta.Name] = struct{}{}
+	}
+	var missingNames []string
+	for _, node := range nodes {
+		if _, ok := kubeNodeNames[node.Name]; !ok {
+			missingNames = append(missingNames, node.Name)
+		}
+	}
+	if len(nodes) != len(kubeNodes.Items) || len(missingNames) > 0 {
+		msg := fmt.Sprintf("The number of system nodes: %d does not match the number of k8s nodes: %d", len(nodes), len(kubeNodes.Items))
+		if len(missingNames) > 0 {
+			msg = fmt.Sprintf("%s (missing in k8s: %s)", msg, strings.Join(missingNames, ", "))
+		}
+		logger.Log.Error(msg)
+		result.Msg = msg
 		result.Level = StatusError
-		return nil, result
+		return kubeNodes.Items, result
 	}
 
 	return kubeNodes.Items, result
