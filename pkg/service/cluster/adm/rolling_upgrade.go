@@ -164,6 +164,11 @@ func (r *RollingRunner) ExecuteUpgrade(ctx context.Context, cfg RollingUpgradeCo
 		nodeInterval = 5 * time.Second
 	}
 
+	var clusterSnap firstMasterCustomizations
+	if r.KubeClient != nil {
+		clusterSnap = snapshotFirstMasterCustomizations(ctx, r.KubeClient, r.logf)
+	}
+
 	for _, step := range steps {
 		idx := findDetailIndex(details, step.TaskName)
 		if idx >= 0 && details[idx].Status == constant.TaskLogStatusSuccess {
@@ -181,7 +186,7 @@ func (r *RollingRunner) ExecuteUpgrade(ctx context.Context, cfg RollingUpgradeCo
 		case StepKindRollingEtcd:
 			stepErr = r.runRollingEtcd(cfg, step)
 		case StepKindRollingMaster:
-			stepErr = r.runRollingMaster(ctx, cfg, step, targetKubeVersion, runtimeUpgradeNeeded, nodeTimeout, nodeInterval)
+			stepErr = r.runRollingMaster(ctx, cfg, step, targetKubeVersion, runtimeUpgradeNeeded, nodeTimeout, nodeInterval, &clusterSnap)
 		case StepKindRollingWorker:
 			stepErr = r.runRollingWorkerBatch(ctx, cfg, step, targetKubeVersion, runtimeUpgradeNeeded, nodeTimeout, nodeInterval)
 		case StepKindUpdateCertificates:
@@ -235,6 +240,7 @@ func (r *RollingRunner) runRollingMaster(
 	targetKubeVer string,
 	upgradeRuntime bool,
 	nodeTimeout, nodeInterval time.Duration,
+	clusterSnap *firstMasterCustomizations,
 ) error {
 	nodeName := step.Targets[0]
 	role := "master"
@@ -243,12 +249,26 @@ func (r *RollingRunner) runRollingMaster(
 	}
 	r.logf("[rolling-upgrade] upgrading control-plane node %s (%s) to %s", nodeName, role, targetKubeVer)
 
-	// Snapshot cluster-level customizations that `kubeadm upgrade apply` on first-master
-	// routinely overwrites (kube-proxy custom nodeAffinity such as KubeEdge edge exclusion,
-	// and kube-system/kubelet-config serializeImagePulls: false).
+	// Refresh snapshot before each control-plane node if any customization was not yet captured
+	// (e.g., on checkpoint resume), preserving custom kube-proxy nodeAffinity (such as KubeEdge
+	// edge exclusion) and kube-system/kubelet-config serializeImagePulls: false across ALL
+	// control-plane upgrades — kubeadm >= 1.30 can reconcile/overwrite kube-proxy affinity on
+	// non-first master steps as well.
 	var snap firstMasterCustomizations
-	if step.IsFirst && r.KubeClient != nil {
-		snap = snapshotFirstMasterCustomizations(ctx, r.KubeClient, r.logf)
+	if clusterSnap != nil {
+		snap = *clusterSnap
+	}
+	if r.KubeClient != nil && (snap.kubeProxyAffinity == nil || !snap.serializeImagePullsFalse) {
+		fresh := snapshotFirstMasterCustomizations(ctx, r.KubeClient, r.logf)
+		if snap.kubeProxyAffinity == nil && fresh.kubeProxyAffinity != nil {
+			snap.kubeProxyAffinity = fresh.kubeProxyAffinity
+		}
+		if !snap.serializeImagePullsFalse && fresh.serializeImagePullsFalse {
+			snap.serializeImagePullsFalse = true
+		}
+		if clusterSnap != nil {
+			*clusterSnap = snap
+		}
 	}
 
 	vars := buildNodeUpgradeVars(cfg, targetKubeVer, role, upgradeRuntime, 1)
@@ -262,10 +282,8 @@ func (r *RollingRunner) runRollingMaster(
 		if err := clusterUtil.WaitNodeReadyAndVersion(ctx, r.KubeClient, nodeName, targetKubeVer, nodeTimeout, nodeInterval); err != nil {
 			return fmt.Errorf("master node %s did not become Ready at %s: %w", nodeName, targetKubeVer, err)
 		}
-		if step.IsFirst {
-			ensureFailCgroupV1False := cfg.AllowCgroupV1 && isK8sMinorAtLeast(targetKubeVer, 35)
-			restoreFirstMasterCustomizations(ctx, r.KubeClient, snap, ensureFailCgroupV1False, r.logf)
-		}
+		ensureFailCgroupV1False := cfg.AllowCgroupV1 && isK8sMinorAtLeast(targetKubeVer, 35)
+		restoreFirstMasterCustomizations(ctx, r.KubeClient, snap, ensureFailCgroupV1False, r.logf)
 	}
 	return nil
 }
@@ -377,15 +395,19 @@ func isK8sMinorAtLeast(ver string, minMinor int) bool {
 	return p.Major > 1 || (p.Major == 1 && p.Minor >= minMinor)
 }
 
+func hasCustomAffinity(a *corev1.Affinity) bool {
+	return a != nil && (a.NodeAffinity != nil || a.PodAffinity != nil || a.PodAntiAffinity != nil)
+}
+
 func snapshotFirstMasterCustomizations(ctx context.Context, client kubernetes.Interface, logf func(string, ...interface{})) firstMasterCustomizations {
 	var snap firstMasterCustomizations
 	snapCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
 	if ds, err := client.AppsV1().DaemonSets("kube-system").Get(snapCtx, "kube-proxy", metav1.GetOptions{}); err == nil && ds != nil {
-		if ds.Spec.Template.Spec.Affinity != nil {
+		if hasCustomAffinity(ds.Spec.Template.Spec.Affinity) {
 			snap.kubeProxyAffinity = ds.Spec.Template.Spec.Affinity.DeepCopy()
-			logf("[rolling-upgrade] snapshotted custom kube-system/kube-proxy DaemonSet affinity before first-master upgrade")
+			logf("[rolling-upgrade] snapshotted custom kube-system/kube-proxy DaemonSet affinity before control-plane upgrade")
 		}
 	}
 
@@ -427,7 +449,7 @@ func restoreFirstMasterCustomizations(
 				continue
 			}
 			lastErr = nil
-			logf("[rolling-upgrade] restored custom kube-system/kube-proxy DaemonSet affinity after first-master upgrade")
+			logf("[rolling-upgrade] restored custom kube-system/kube-proxy DaemonSet affinity after control-plane upgrade")
 			break
 		}
 		if lastErr != nil {

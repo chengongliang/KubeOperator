@@ -688,3 +688,95 @@ func TestRestoreFirstMasterCustomizations_NonNilOverwrittenAffinity(t *testing.T
 		})
 	}
 }
+
+func TestRollingRunner_RestoresKubeProxyAffinityAfterEveryMaster(t *testing.T) {
+	ctx := context.Background()
+	edgeExclusion := &corev1.Affinity{
+		NodeAffinity: &corev1.NodeAffinity{
+			RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+				NodeSelectorTerms: []corev1.NodeSelectorTerm{{
+					MatchExpressions: []corev1.NodeSelectorRequirement{{
+						Key:      "node-role.kubernetes.io/edge",
+						Operator: corev1.NodeSelectorOpDoesNotExist,
+					}},
+				}},
+			},
+		},
+	}
+
+	client := fake.NewSimpleClientset(
+		seedNode("m1", "v1.36.8", "containerd://2.3.8", false),
+		seedNode("m2", "v1.36.8", "containerd://2.3.8", false),
+		seedNode("m3", "v1.36.8", "containerd://2.3.8", false),
+		&appsv1.DaemonSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "kube-proxy", Namespace: "kube-system"},
+			Spec: appsv1.DaemonSetSpec{
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{Affinity: edgeExclusion.DeepCopy()},
+				},
+			},
+		},
+		&corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: "kubelet-config", Namespace: "kube-system"},
+			Data: map[string]string{
+				"kubelet": "apiVersion: kubelet.config.k8s.io/v1beta1\nkind: KubeletConfiguration\nserializeImagePulls: false\n",
+			},
+		},
+	)
+
+	runner := &RollingRunner{
+		KubeClient: client,
+		Writer:     &bytes.Buffer{},
+		BackupRunner: func(k kobe.Interface, writer io.Writer) error {
+			return nil
+		},
+		KobeFactory: func(targets []string, extraVars map[string]string) kobe.Interface {
+			return &recordingKobe{
+				targets:   targets,
+				extraVars: extraVars,
+				onRun: func(call recordedCall) error {
+					if call.Playbook == constant.PlaybookUpgradeRollingNode {
+						// Simulate kubeadm overwriting kube-proxy affinity on BOTH first-master (m1)
+						// and the final control-plane node (m3), as observed on K8s >= 1.30.
+						if len(call.Targets) == 1 && (call.Targets[0] == "m1" || call.Targets[0] == "m3") {
+							ds, _ := client.AppsV1().DaemonSets("kube-system").Get(ctx, "kube-proxy", metav1.GetOptions{})
+							ds.Spec.Template.Spec.Affinity = &corev1.Affinity{}
+							_, _ = client.AppsV1().DaemonSets("kube-system").Update(ctx, ds, metav1.UpdateOptions{})
+						}
+						for _, nodeName := range call.Targets {
+							n, _ := client.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+							n.Status.NodeInfo.KubeletVersion = call.ExtraVars["kube_upgrade_version"]
+							_, _ = client.CoreV1().Nodes().Update(ctx, n, metav1.UpdateOptions{})
+						}
+					}
+					return nil
+				},
+			}
+		},
+	}
+
+	cfg := RollingUpgradeConfig{
+		ClusterName:      "kofct",
+		CurrentVersion:   "v1.36.8-ko1",
+		TargetVersion:    "v1.37.4-ko1",
+		RuntimeType:      "containerd",
+		OldVars:          map[string]string{"etcd_version": "v3.6.8", "containerd_version": "2.3.8"},
+		NewVars:          map[string]string{"etcd_version": "v3.6.8", "containerd_version": "2.3.8"},
+		Masters:          []string{"m1", "m2", "m3"},
+		AllowCgroupV1:    true,
+		NodeReadyTimeout: 2 * time.Second,
+		NodePollInterval: 5 * time.Millisecond,
+	}
+
+	if _, err := runner.ExecuteUpgrade(ctx, cfg, nil); err != nil {
+		t.Fatalf("ExecuteUpgrade failed: %v", err)
+	}
+
+	ds, err := client.AppsV1().DaemonSets("kube-system").Get(ctx, "kube-proxy", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get kube-proxy failed: %v", err)
+	}
+	if !reflect.DeepEqual(ds.Spec.Template.Spec.Affinity, edgeExclusion) {
+		t.Fatalf("expected kube-proxy affinity restored after final master m3:\n got: %+v\nwant: %+v", ds.Spec.Template.Spec.Affinity, edgeExclusion)
+	}
+}
